@@ -17,6 +17,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -3921,7 +3922,9 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         stockEntry.setTextSize(16);
         stockEntry.setClickable(true);
         stockEntry.setPadding(0, dp(12), 0, dp(4));
-        stockEntry.setCompoundDrawablesWithIntrinsicBounds(R.drawable.baseline_edit_24, 0, 0, 0);
+        Drawable stockEditIcon = getResources().getDrawable(R.drawable.baseline_edit_24).mutate();
+        stockEditIcon.setColorFilter(getResources().getColor(R.color.white), PorterDuff.Mode.SRC_IN);
+        stockEntry.setCompoundDrawablesWithIntrinsicBounds(stockEditIcon, null, null, null);
         stockEntry.setCompoundDrawablePadding(dp(12));
         updateMedicineInfoStockEntry(stockEntry, title);
         stockEntry.setOnClickListener(v -> showMedicineInfoStockDialog(name, stockEntry));
@@ -4109,8 +4112,10 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
 
         AlertDialog.Builder alert = new AlertDialog.Builder(this);
         alert.setTitle(R.string.modify_stock);
+        final double currentStock = rb.getTotalStock(title);
         final EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        input.setText(String.valueOf(currentStock));
         FrameLayout inputFrame = new FrameLayout(this);
         inputFrame.setPadding(dp(20), dp(4), dp(20), 0);
         inputFrame.addView(input, new FrameLayout.LayoutParams(
@@ -4121,6 +4126,9 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
                 double quantity = Double.parseDouble(input.getText().toString().trim());
                 if (quantity <= 0) {
                     Toast.makeText(getApplicationContext(), R.string.stock_must_be_positive, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (Double.compare(quantity, currentStock) == 0) {
                     return;
                 }
                 rb.replaceStock(title, quantity);
