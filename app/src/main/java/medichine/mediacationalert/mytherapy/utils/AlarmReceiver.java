@@ -18,6 +18,7 @@ import android.graphics.Color;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
+import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
 import androidx.legacy.content.WakefulBroadcastReceiver;
@@ -1115,16 +1116,27 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
             triggerAtMillis = now + 1000L;
         }
 
-        Intent showIntent = new Intent(context, MainActivity.class);
-        showIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent showPendingIntent = PendingIntent.getActivity(
-                context,
-                requestCodeFor("alarm_clock|" + triggerAtMillis, 0),
-                showIntent,
-                AppUtils.Companion.getFlag());
-        mAlarmManager.setAlarmClock(
-                new AlarmManager.AlarmClockInfo(triggerAtMillis, showPendingIntent),
-                pendingIntent);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || mAlarmManager.canScheduleExactAlarms()) {
+            try {
+                Intent showIntent = new Intent(context, MainActivity.class);
+                showIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                PendingIntent showPendingIntent = PendingIntent.getActivity(
+                        context,
+                        requestCodeFor("alarm_clock|" + triggerAtMillis, 0),
+                        showIntent,
+                        AppUtils.Companion.getFlag());
+                mAlarmManager.setAlarmClock(
+                        new AlarmManager.AlarmClockInfo(triggerAtMillis, showPendingIntent),
+                        pendingIntent);
+                return;
+            } catch (SecurityException e) {
+                // Permission may change between the check and the scheduling call.
+                Log.w("AlarmReceiver", "Exact alarm denied; scheduling an inexact reminder", e);
+            }
+        }
+
+        // A restored app may have reminders but no exact-alarm grant on the new device.
+        mAlarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent);
     }
 
     public void cancelAlarm(Context context, int ID) {

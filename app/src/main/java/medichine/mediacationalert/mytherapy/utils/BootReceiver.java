@@ -1,8 +1,10 @@
 package medichine.mediacationalert.mytherapy.utils;
 
+import android.app.AlarmManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 
 import medichine.mediacationalert.mytherapy.activity.MainActivity;
 
@@ -13,8 +15,17 @@ public class BootReceiver extends BroadcastReceiver {
         if (!Intent.ACTION_BOOT_COMPLETED.equals(action)
                 && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
                 && !Intent.ACTION_TIME_CHANGED.equals(action)
-                && !Intent.ACTION_TIMEZONE_CHANGED.equals(action)) {
+                && !Intent.ACTION_TIMEZONE_CHANGED.equals(action)
+                && !AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED.equals(action)) {
             return;
+        }
+
+        if (AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED.equals(action)
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+            if (alarmManager == null || !alarmManager.canScheduleExactAlarms()) {
+                return;
+            }
         }
 
         ReminderDatabase rb = new ReminderDatabase(context);
