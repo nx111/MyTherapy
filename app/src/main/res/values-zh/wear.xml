@@ -1,5 +1,6 @@
 <resources>
     <string name="watch_pairing">配对手表</string>
+    <string name="watch_pairing_bound">配对手表（已绑定 %1$s）</string>
     <string name="watch_settings_summary">绑定手表，同步服药提醒与记录</string>
     <string name="watch_choose_account">选择用药账号</string>
     <string name="watch_account_label">用药账号 · %1$s</string>
@@ -15,7 +16,10 @@
     <string name="watch_offline">离线 · 手机和手表会各自提醒</string>
     <string name="watch_queued">手机待发送 %1$d 条</string>
     <string name="watch_sync">立即同步</string>
-    <string name="watch_unpair">解绑或更换手表</string>
+    <string name="watch_pair_new">绑定新手表</string>
+    <string name="watch_replace_help">当前手表为「%1$s」。新手表完成配对后会替换它。如果旧手表还有未同步的服药记录，请先同步。是否继续绑定新手表？</string>
+    <string name="watch_continue_pairing">继续绑定</string>
+    <string name="watch_unpair">解绑手表</string>
     <string name="watch_unpair_help">可先补传手表上的服药记录，再解除绑定。如果手表已遗失，可立即撤销它的访问权限。</string>
     <string name="watch_unpair_after_sync">同步后解绑</string>
     <string name="watch_revoke">立即撤销</string>

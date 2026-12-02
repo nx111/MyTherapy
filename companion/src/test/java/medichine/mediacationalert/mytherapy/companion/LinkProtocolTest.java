@@ -23,13 +23,23 @@ import static org.junit.Assert.*;
 @Config(sdk = 31)
 public class LinkProtocolTest {
     private long now = 1_700_000_000_000L;
-    private Side phone, watch;
+    private Side phone, watch, replacement;
     private static final JSONObject EMPTY = new JSONObject();
+
+    private static final class Sent {
+        final String to;
+        final JSONObject packet;
+
+        Sent(String to, JSONObject packet) {
+            this.to = to;
+            this.packet = packet;
+        }
+    }
 
     private final class Side {
         final String node;
         final boolean isWatch;
-        final List<JSONObject> sent = new ArrayList<>();
+        final List<Sent> sent = new ArrayList<>();
         final List<String> applied = new ArrayList<>();
         final List<JSONObject> bodies = new ArrayList<>();
         LinkProtocol link;
@@ -60,15 +70,25 @@ public class LinkProtocolTest {
         }
 
         void emit(String to, JSONObject packet) {
-            assertEquals(isWatch ? "phone" : "watch", to);
-            sent.add(packet);
+            if (replacement == null || isWatch) {
+                assertEquals(isWatch ? "phone" : "watch", to);
+            }
+            sent.add(new Sent(to, packet));
         }
 
         void tick() { tx(() -> link.tick(this::emit, now)); }
         JSONObject packet(String op) {
-            for (int i = 0; i < sent.size(); i++)
-                if (op.equals(sent.get(i).optString("op"))) return sent.remove(i);
-            throw new AssertionError(node + " did not send " + op);
+            return packet(op, isWatch ? "phone" : "watch");
+        }
+
+        JSONObject packet(String op, String to) {
+            for (int i = 0; i < sent.size(); i++) {
+                Sent frame = sent.get(i);
+                if (op.equals(frame.packet.optString("op")) && to.equals(frame.to)) {
+                    return sent.remove(i).packet;
+                }
+            }
+            throw new AssertionError(node + " did not send " + op + " to " + to);
         }
 
         void receive(String source, JSONObject packet) throws Exception {
@@ -94,8 +114,8 @@ public class LinkProtocolTest {
 
         void transfer(Side other) throws Exception {
             tick();
-            other.receive(node, packet("data"));
-            receive(other.node, other.packet("ack"));
+            other.receive(node, packet("data", other.node));
+            receive(other.node, other.packet("ack", node));
         }
     }
 
@@ -107,6 +127,7 @@ public class LinkProtocolTest {
     @After public void tearDown() {
         phone.link.db.close();
         watch.link.db.close();
+        if (replacement != null) replacement.link.db.close();
     }
 
     private String offer() throws Exception {
@@ -137,6 +158,117 @@ public class LinkProtocolTest {
         assertEquals(7, watch.link.record("active").getInt("account"));
         assertEquals("Account", watch.link.record("active").getString("name"));
         return id;
+    }
+
+    private String offerReplacement(String currentId) throws Exception {
+        if (replacement == null) replacement = new Side("replacement", true);
+        assertTrue(phone.link.request(replacement.node, "Replacement", 7, "Account", currentId, now));
+        phone.tick();
+        JSONObject offer = phone.packet("offer", replacement.node);
+        replacement.receive(phone.node, offer);
+        String id = offer.getString("id");
+        assertNotEquals(currentId, id);
+        assertEquals(id, replacement.link.record("pending").getString("id"));
+        return id;
+    }
+
+    private JSONObject acceptReplacement(String candidateId) {
+        replacement.link.accept(candidateId);
+        replacement.tick();
+        return replacement.packet("accept");
+    }
+
+    private void assertOldBindingWorks(String id, int snapshots) throws Exception {
+        assertEquals(id, phone.link.record("active").getString("id"));
+        assertEquals(watch.node, phone.link.record("active").getString("node"));
+        assertEquals(id, watch.link.record("active").getString("id"));
+        phone.link.enqueue("snapshot", LinkProtocol.object("version", snapshots));
+        phone.transfer(watch);
+        assertFalse(phone.sent.stream().anyMatch(frame ->
+                "revoke".equals(frame.packet.optString("op")) && watch.node.equals(frame.to)));
+        assertEquals(snapshots, watch.bodies.size());
+        assertEquals(snapshots, watch.bodies.get(snapshots - 1).getInt("version"));
+        assertEquals(0, phone.link.db.queued());
+        watch.link.enqueue("action", LinkProtocol.object("at", snapshots));
+        watch.transfer(phone);
+        assertEquals(snapshots, phone.bodies.get(snapshots - 1).getInt("at"));
+    }
+
+    @Test public void cancelledReplacementPreservesOldBinding() throws Exception {
+        String currentId = pair();
+        String candidateId = offerReplacement(currentId);
+        JSONObject accept = acceptReplacement(candidateId);
+        phone.link.retire("pending", true, now);
+        phone.tick();
+        JSONObject revoke = phone.packet("revoke", replacement.node);
+        assertEquals(candidateId, revoke.getString("id"));
+        replacement.receive(phone.node, revoke);
+        phone.receive(replacement.node, replacement.packet("revoked"));
+        phone.receive(replacement.node, accept);
+        assertFalse(phone.link.record("pending").has("id"));
+        assertFalse(replacement.link.record("pending").has("id"));
+        assertOldBindingWorks(currentId, 1);
+    }
+
+    @Test public void expiredReplacementRejectsDelayedBoundAndPreservesOldBinding() throws Exception {
+        String currentId = pair();
+        String candidateId = offerReplacement(currentId);
+        phone.receive(replacement.node, acceptReplacement(candidateId));
+        phone.tick();
+        replacement.receive(phone.node, phone.packet("commit", replacement.node));
+        JSONObject bound = replacement.packet("bound");
+
+        now += LinkProtocol.TTL + 1;
+        phone.receive(replacement.node, bound);
+        assertFalse(phone.link.record("pending").has("id"));
+        phone.tick();
+        JSONObject revoke = phone.packet("revoke", replacement.node);
+        assertEquals(candidateId, revoke.getString("id"));
+        replacement.receive(phone.node, revoke);
+        phone.receive(replacement.node, replacement.packet("revoked"));
+        assertFalse(replacement.link.record("active").has("id"));
+        assertOldBindingWorks(currentId, 1);
+    }
+
+    @Test public void replacementSwitchesOnlyOnBoundFromCandidateAndRevokesOldWatch() throws Exception {
+        String currentId = pair();
+        assertFalse(phone.link.request("replacement", "Replacement", 7, "Account", "stale-pair", now));
+        assertFalse(phone.link.request(watch.node, "Watch", 7, "Account", currentId, now));
+        assertFalse(phone.link.record("pending").has("id"));
+
+        String candidateId = offerReplacement(currentId);
+        JSONObject accept = acceptReplacement(candidateId);
+        phone.receive(watch.node, accept);
+        assertOldBindingWorks(currentId, 1);
+        assertFalse(phone.sent.stream().anyMatch(frame -> "commit".equals(frame.packet.optString("op"))));
+
+        phone.receive(replacement.node, accept);
+        phone.restart();
+        assertOldBindingWorks(currentId, 2);
+        JSONObject commit = phone.packet("commit", replacement.node);
+        assertEquals(candidateId, commit.getString("id"));
+        replacement.receive(phone.node, commit);
+        JSONObject bound = replacement.packet("bound");
+        phone.receive(watch.node, bound);
+        assertOldBindingWorks(currentId, 3);
+
+        phone.sent.clear();
+        phone.receive(replacement.node, bound);
+        assertEquals(candidateId, phone.link.record("active").getString("id"));
+        assertEquals(replacement.node, phone.link.record("active").getString("node"));
+        assertFalse(phone.link.record("pending").has("id"));
+        replacement.receive(phone.node, phone.packet("online", replacement.node));
+        phone.tick();
+        JSONObject revoke = phone.packet("revoke", watch.node);
+        assertEquals(currentId, revoke.getString("id"));
+        watch.receive(phone.node, revoke);
+        phone.receive(watch.node, watch.packet("revoked"));
+        assertFalse(watch.link.record("active").has("id"));
+
+        phone.link.enqueue("snapshot", LinkProtocol.object("version", 4));
+        phone.transfer(replacement);
+        assertEquals(4, replacement.bodies.get(0).getInt("version"));
+        assertEquals(0, phone.link.db.queued());
     }
 
     @Test public void firstPairPullAndOfflineReconnectKeepOrderAndDoNotLoopOnAck() throws Exception {
@@ -231,7 +363,7 @@ public class LinkProtocolTest {
         assertEquals(2, phone.link.db.queued());
         watch.receive("another-phone", first);
         assertTrue(watch.applied.isEmpty());
-        assertFalse(watch.sent.stream().anyMatch(p -> "ack".equals(p.optString("op"))));
+        assertFalse(watch.sent.stream().anyMatch(frame -> "ack".equals(frame.packet.optString("op"))));
         watch.sent.clear();
         watch.receive("phone", first);
         JSONObject ack = watch.packet("ack");
@@ -298,7 +430,7 @@ public class LinkProtocolTest {
         watch.restart(); // Died after receiving drain, before the journal callback ran.
         assertTrue(watch.link.needsPreparation());
         watch.tick();
-        assertEquals("drain", watch.sent.get(0).getString("op"));
+        assertEquals("drain", watch.sent.get(0).packet.getString("op"));
         watch.sent.clear();
         assertFalse(phone.link.enqueueBeforeUnpair(pair, action));
         assertFalse(watch.link.enqueueBeforeUnpair("retired-binding", action));
@@ -314,7 +446,7 @@ public class LinkProtocolTest {
         assertEquals(0, watch.link.db.queued());
         watch.sent.clear();
         watch.tick();
-        assertEquals("drain", watch.sent.get(0).getString("op"));
+        assertEquals("drain", watch.sent.get(0).packet.getString("op"));
         watch.sent.clear();
 
         // The retried callback finds an empty business journal and returns successfully.

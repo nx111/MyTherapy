@@ -53,12 +53,21 @@ public class WatchPairingActivity extends AppCompatActivity {
     private boolean unavailable;
     private boolean visible;
     private int searchGeneration;
+    private String choosingFor = "";
+    private String confirmingFor = "";
+
+    static String pairingTitle(Context context) {
+        return CompanionLink.isConfirmed(context) ? context.getString(R.string.watch_pairing_bound, Build.MODEL)
+                : context.getString(R.string.watch_pairing);
+    }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         try (ReminderDatabase database = new ReminderDatabase(this)) {
             accounts = database.getAccounts();
-            int accountId = state == null ? database.getCurrentAccountId() : state.getInt("account");
+            int accountId = CompanionLink.accountId(this);
+            if (accountId < 0) accountId = database.getCurrentAccountId();
+            if (state != null) accountId = state.getInt("account", accountId);
             for (Account account : accounts) {
                 if (account.mId == accountId) selected = account;
             }
@@ -78,11 +87,16 @@ public class WatchPairingActivity extends AppCompatActivity {
         setContentView(page);
         setSupportActionBar(toolbar);
         if (getSupportActionBar() != null) getSupportActionBar().setDisplayHomeAsUpEnabled(true);
+        if (state != null) choosingFor = state.getString("choosingFor", "");
+        String pair = state == null ? CompanionLink.pairId(this) : state.getString("confirmingFor", "");
+        if (!pair.isEmpty()) confirmReplacement(pair);
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         if (selected != null) out.putInt("account", selected.mId);
+        out.putString("choosingFor", choosingFor);
+        out.putString("confirmingFor", confirmingFor);
     }
 
     @Override public boolean onOptionsItemSelected(MenuItem item) {
@@ -150,7 +164,23 @@ public class WatchPairingActivity extends AppCompatActivity {
         if (!visible) return;
         handler.removeCallbacks(updateCode);
         content.removeAllViews();
-        if (!CompanionLink.pairId(this).isEmpty()) {
+        if (getSupportActionBar() != null) getSupportActionBar().setTitle(pairingTitle(this));
+        String pairId = CompanionLink.pairId(this);
+        if (!choosingFor.equals(pairId) || CompanionLink.isDraining(this)) choosingFor = "";
+        String code = CompanionLink.pendingCode(this);
+        if (!code.isEmpty()) {
+            String displayedId = CompanionLink.pendingId(this);
+            label(getString(R.string.watch_verify), 22);
+            label(code, 36).setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            label(getString(R.string.watch_code_help, CompanionLink.pendingAccountName(this)), 16);
+            button(getString(R.string.cancel), v -> {
+                CompanionLink.cancelPair(this, displayedId);
+                render();
+            });
+            handler.postDelayed(updateCode, 5000);
+            return;
+        }
+        if (!pairId.isEmpty() && choosingFor.isEmpty()) {
             String peerId = CompanionLink.peerId(this);
             boolean reachable = false;
             for (Node watch : watches) {
@@ -167,20 +197,10 @@ public class WatchPairingActivity extends AppCompatActivity {
                 search();
                 CompanionLink.refresh(this);
             });
+            if (CompanionLink.isConfirmed(this) && !CompanionLink.isDraining(this)) {
+                button(getString(R.string.watch_pair_new), v -> confirmReplacement(pairId));
+            }
             button(getString(R.string.watch_unpair), v -> showUnpair());
-            return;
-        }
-        String code = CompanionLink.pendingCode(this);
-        if (!code.isEmpty()) {
-            String displayedId = CompanionLink.pendingId(this);
-            label(getString(R.string.watch_verify), 22);
-            label(code, 36).setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            label(getString(R.string.watch_code_help, CompanionLink.pendingAccountName(this)), 16);
-            button(getString(R.string.cancel), v -> {
-                CompanionLink.cancelPair(this, displayedId);
-                render();
-            });
-            handler.postDelayed(updateCode, 5000);
             return;
         }
         if (selected != null) {
@@ -188,19 +208,48 @@ public class WatchPairingActivity extends AppCompatActivity {
         }
         label(getString(R.string.watch_choose_device), 22);
         label(getString(R.string.watch_start_help), 16);
+        String currentWatch = pairId.isEmpty() ? "" : CompanionLink.peerId(this);
+        boolean hasCandidate = false;
         for (Node watch : watches) {
+            if (watch.getId().equals(currentWatch)) continue;
+            hasCandidate = true;
             Button pair = button(watch.getDisplayName(), v -> {
-                CompanionLink.requestPair(this, watch.getId(), watch.getDisplayName(),
-                        selected.mId, selected.mName);
+                if (CompanionLink.requestPair(this, watch.getId(), watch.getDisplayName(),
+                        selected.mId, selected.mName, pairId)) choosingFor = "";
                 render();
             });
             pair.setEnabled(selected != null);
         }
-        if (watches.isEmpty()) {
+        if (!hasCandidate) {
             label(getString(unavailable ? R.string.watch_unavailable
                     : searching ? R.string.watch_searching : R.string.watch_none), 16);
         }
         button(getString(R.string.watch_refresh), v -> search());
+        if (!choosingFor.isEmpty()) {
+            button(getString(R.string.cancel), v -> {
+                choosingFor = "";
+                render();
+            });
+        }
+    }
+
+    private void confirmReplacement(String pair) {
+        if (!canReplace(pair)) return;
+        confirmingFor = pair;
+        new AlertDialog.Builder(this).setTitle(R.string.watch_pair_new)
+                .setMessage(getString(R.string.watch_replace_help, CompanionLink.peerName(this)))
+                .setPositiveButton(R.string.watch_continue_pairing, (dialog, which) -> {
+                    if (canReplace(pair)) choosingFor = pair;
+                    search();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .setOnDismissListener(dialog -> confirmingFor = "")
+                .show();
+    }
+
+    private boolean canReplace(String pair) {
+        return pair.equals(CompanionLink.pairId(this)) && CompanionLink.isConfirmed(this)
+                && !CompanionLink.isDraining(this) && CompanionLink.pendingId(this).isEmpty();
     }
 
     private void chooseAccount() {

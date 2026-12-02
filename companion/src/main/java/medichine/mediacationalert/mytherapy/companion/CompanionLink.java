@@ -28,11 +28,21 @@ public final class CompanionLink {
     public static String pendingCode(Context c) { return pending(c).optString("code"); }
     public static String pendingAccountName(Context c) { return pending(c).optString("name"); }
     public static String pendingId(Context c) { return pending(c).optString("id"); }
+    public static boolean isConfirmed(Context c) { return LinkRuntime.get(c).confirmed(); }
     public static boolean isDraining(Context c) { return LinkRuntime.get(c).draining(); }
     public static int queued(Context c) { return LinkRuntime.get(c).queued(); }
 
     public static void requestPair(Context c, String nodeId, String nodeName, int accountId, String accountName) {
         LinkRuntime.get(c).edit(p -> p.request(nodeId, nodeName, accountId, accountName, System.currentTimeMillis()));
+    }
+
+    /** The empty ID starts a first pairing. Replacing a watch requires the ID the user approved. */
+    public static boolean requestPair(Context c, String nodeId, String nodeName, int accountId, String accountName,
+                                      String expectedPairId) {
+        boolean[] started = {false};
+        LinkRuntime.get(c).edit(p -> started[0] = p.request(nodeId, nodeName, accountId, accountName,
+                expectedPairId, System.currentTimeMillis()));
+        return started[0];
     }
 
     public static void acceptPair(Context c) { acceptPair(c, pendingId(c)); }

@@ -68,21 +68,30 @@ final class LinkProtocol {
 
     void expire(long now) {
         JSONObject p = record("pending");
-        if (p.has("id") && p.optLong("expires") <= now) retire("pending", true, now);
+        if (p.has("id") && (p.optLong("expires") <= now
+                || (!p.optString("replaces").isEmpty() && db.number("drain") != 0))) retire("pending", true, now);
         db.sql("DELETE FROM codes WHERE expires<=?", now);
         db.sql("DELETE FROM retired WHERE expires<=? AND notify=0", now);
     }
 
     void request(String node, String peer, int account, String name, long now) {
+        if (!request(node, peer, account, name, "", now))
+            throw new IllegalStateException("Unpair the current device first");
+    }
+
+    boolean request(String node, String peer, int account, String name, String expectedPairId, long now) {
         if (watch || node == null || node.isEmpty() || account < 0 || name == null || peer == null
                 || name.length() > 1024 || peer.length() > 1024)
             throw new IllegalArgumentException("Invalid phone pairing request");
-        if (record("active").has("id")) throw new IllegalStateException("Unpair the current device first");
+        JSONObject active = record("active");
+        if (!active.optString("id").equals(expectedPairId)) return false;
+        if (active.has("id") && (node.equals(active.optString("node")) || db.number("confirmed") == 0
+                || db.number("drain") != 0)) return false;
         JSONObject old = record("pending");
         if (node.equals(old.optString("node")) && account == old.optInt("account", -1)
-                && name.equals(old.optString("name"))) {
+                && name.equals(old.optString("name")) && expectedPairId.equals(old.optString("replaces"))) {
             advance = true;
-            return;
+            return true;
         }
         retire("pending", true, now);
         String code;
@@ -91,8 +100,9 @@ final class LinkProtocol {
         } while (!db.first("SELECT code FROM codes WHERE code=?", code).isEmpty());
         db.sql("INSERT INTO codes VALUES(?,?)", code, now + TTL);
         db.set("pending", object("id", UUID.randomUUID().toString(), "node", node, "peer", peer,
-                "account", account, "name", name, "code", code, "expires", now + TTL));
+                "account", account, "name", name, "code", code, "expires", now + TTL, "replaces", expectedPairId));
         mark();
+        return true;
     }
 
     void accept(String expectedId) {
@@ -102,13 +112,18 @@ final class LinkProtocol {
         mark();
     }
 
+    private void rememberRetired(JSONObject p, boolean notify, long now) {
+        db.sql("INSERT OR REPLACE INTO retired VALUES(?,?,?,?)", p.optString("id"),
+                p.optString("node"), now + TTL * 2, notify ? 1 : 0);
+    }
+
     void retire(String key, boolean notify, long now) {
         JSONObject p = record(key);
         if (!p.has("id")) return;
-        db.sql("INSERT OR REPLACE INTO retired VALUES(?,?,?,?)", p.optString("id"),
-                p.optString("node"), now + TTL * 2, notify ? 1 : 0);
+        rememberRetired(p, notify, now);
         db.set(key, null);
         if ("active".equals(key)) {
+            if (p.optString("id").equals(record("pending").optString("replaces"))) retire("pending", true, now);
             db.resetStream();
             db.set("cleanup", 1);
         } else {
@@ -119,6 +134,7 @@ final class LinkProtocol {
 
     private void activate(JSONObject pending) {
         db.resetStream();
+        pending.remove("replaces");
         db.set("active", pending);
         db.set("pending", null);
         db.set("accepted", null);
@@ -204,7 +220,9 @@ final class LinkProtocol {
         }
         JSONObject p = record("pending");
         if (p.has("id")) {
-            if (!watch) wire.send(p.optString("node"), object("op","offer","id",p.optString("id"),
+            if (!watch && db.number("accepted") != 0)
+                wire.send(p.optString("node"), object("op","commit","id",p.optString("id")));
+            else if (!watch) wire.send(p.optString("node"), object("op","offer","id",p.optString("id"),
                     "code",p.optString("code"),"account",p.optInt("account"),"name",p.optString("name"),
                     "peer",deviceName,"expires",p.optLong("expires")));
             else if (db.number("accepted") != 0)
@@ -245,6 +263,7 @@ final class LinkProtocol {
         if (node.isEmpty() || id.length() != 36) return;
         JSONObject active = record("active"), p = record("pending");
         boolean paired = matches(active, node, id), pending = matches(p, node, id);
+        boolean replacement = pending && active.has("id") && active.optString("id").equals(p.optString("replaces"));
         if ((id.equals(active.optString("id")) && !paired) || (id.equals(p.optString("id")) && !pending))
             return;
         switch (op) {
@@ -271,8 +290,13 @@ final class LinkProtocol {
                 mark();
                 return;
             case "accept":
-                if (!watch && pending && !active.has("id") && db.number("cleanup") == 0
-                        && p.optString("code").equals(f.optString("code"))) activate(p);
+                if (watch || !pending || !p.optString("code").equals(f.optString("code"))) return;
+                if (replacement && db.number("drain") == 0) {
+                    db.set("accepted", 1);
+                    advance = true;
+                } else if (!active.has("id") && p.optString("replaces").isEmpty() && db.number("cleanup") == 0) {
+                    activate(p);
+                }
                 return;
             case "commit":
                 if (!watch) return;
@@ -287,21 +311,31 @@ final class LinkProtocol {
                 return;
             case "gone":
                 if (paired) retire("active", false, now);
+                if (replacement) retire("pending", true, now);
+                return;
+            case "bound":
+                if (!watch && replacement && db.number("accepted") != 0 && db.number("drain") == 0) {
+                    // Keep the old stream live until the new watch has durably committed.
+                    rememberRetired(active, true, now);
+                    db.set("cleanup", 1);
+                    activate(p);
+                } else if (!paired) {
+                    if (!pending) wire.send(node, object("op","gone","id",id));
+                    return;
+                }
+                if (!watch) {
+                    confirm();
+                    wire.send(node, object("op","online","id",id));
+                }
                 return;
             default:
                 if (!paired) {
-                    if (!pending && ("data".equals(op) || "bound".equals(op) || "drain".equals(op)
+                    if (!pending && ("data".equals(op) || "drain".equals(op)
                             || "sealed".equals(op))) wire.send(node, object("op","gone","id",id));
                     return;
                 }
         }
         switch (op) {
-            case "bound":
-                if (!watch) {
-                    confirm();
-                    wire.send(node, object("op","online","id",id));
-                }
-                break;
             case "online":
                 if (watch) confirm();
                 break;

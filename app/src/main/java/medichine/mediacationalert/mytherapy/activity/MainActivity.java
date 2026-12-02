@@ -169,6 +169,7 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
     private ReminderDatabase rb;
     private AlarmReceiver mAlarmReceiver;
     private BroadcastReceiver mInAppConfirmationReceiver;
+    private TextView mWatchPairingRow;
     private AlertDialog mMedicationReminderDialog;
     private String mMedicationReminderDialogScheduledAt;
     private AlertDialog mFollowUpConfirmationDialog;
@@ -712,8 +713,9 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         View systemSettings = systemSettingsRow();
         content.addView(systemSettings);
 
-        TextView watch = settingsRow(R.drawable.outline_watch_24, getString(R.string.watch_pairing),
+        TextView watch = settingsRow(R.drawable.outline_watch_24, WatchPairingActivity.pairingTitle(this),
                 getString(R.string.watch_settings_summary), true);
+        mWatchPairingRow = watch;
         content.addView(watch);
 
         TextView ringtone = settingsRow(
@@ -743,6 +745,9 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
                 .setView(content)
                 .setNegativeButton(R.string.cancel, null)
                 .create();
+        dialog.setOnDismissListener(d -> {
+            if (mWatchPairingRow == watch) mWatchPairingRow = null;
+        });
         systemSettings.setOnClickListener(v -> {
             dialog.dismiss();
             startReminderSystemSettingsGuide();
@@ -756,6 +761,13 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
             openRingtonePicker();
         });
         dialog.show();
+    }
+
+    private void updateWatchPairingRow() {
+        if (mWatchPairingRow != null) {
+            mWatchPairingRow.setText(WatchPairingActivity.pairingTitle(this) + "\n"
+                    + getString(R.string.watch_settings_summary));
+        }
     }
 
     private View systemSettingsRow() {
@@ -1770,6 +1782,7 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
     public void onResume() {
         super.onResume();
         registerInAppConfirmationReceiver();
+        updateWatchPairingRow();
         AlarmReceiver.setAppReminderUiActive(true);
         mDismissedFollowUpConfirmationScheduledAt = null;
         boolean forceTodayPage = shouldForceTodayPageOnActivation();
@@ -1824,7 +1837,9 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         mInAppConfirmationReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                if (AlarmReceiver.ACTION_IN_APP_CONFIRMATION.equals(intent.getAction())) {
+                if (CompanionLink.ACTION_CHANGED.equals(intent.getAction())) {
+                    updateWatchPairingRow();
+                } else if (AlarmReceiver.ACTION_IN_APP_CONFIRMATION.equals(intent.getAction())) {
                     showInAppFollowUpConfirmation(intent.getStringExtra(AlarmReceiver.EXTRA_SCHEDULED_AT));
                 } else if (AlarmReceiver.ACTION_IN_APP_MEDICATION_REMINDER.equals(intent.getAction())) {
                     showInAppMedicationReminder(intent.getStringExtra(AlarmReceiver.EXTRA_SCHEDULED_AT));
@@ -1841,6 +1856,7 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
             }
         };
         IntentFilter filter = new IntentFilter(AlarmReceiver.ACTION_IN_APP_CONFIRMATION);
+        filter.addAction(CompanionLink.ACTION_CHANGED);
         filter.addAction(AlarmReceiver.ACTION_IN_APP_MEDICATION_REMINDER);
         filter.addAction(AlarmReceiver.ACTION_IN_APP_MEDICATION_REMINDER_RESOLVED);
         filter.addAction(AlarmReceiver.ACTION_IN_APP_CONFIRMATION_RESOLVED);

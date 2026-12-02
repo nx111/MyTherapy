@@ -2,25 +2,48 @@ package medichine.mediacationalert.mytherapy.companion;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.robolectric.Shadows.shadowOf;
 
+import android.app.Dialog;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.database.Cursor;
+import android.os.Looper;
 import android.util.Base64;
+import android.view.View;
+import android.widget.TextView;
 
+import androidx.appcompat.app.AlertDialog;
+
+import com.google.android.gms.wearable.CapabilityInfo;
 import com.google.android.gms.wearable.MessageEvent;
+import com.google.android.gms.wearable.Node;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowBuild;
+import org.robolectric.shadows.ShadowDialog;
+import org.robolectric.util.ReflectionHelpers;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collections;
+import java.util.Set;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
+import medichine.mediacationalert.mytherapy.R;
+import medichine.mediacationalert.mytherapy.activity.MainActivity;
+import medichine.mediacationalert.mytherapy.activity.WatchPairingActivity;
 import medichine.mediacationalert.mytherapy.utils.Reminder;
 import medichine.mediacationalert.mytherapy.utils.ReminderDatabase;
 import medichine.mediacationalert.mytherapy.utils.ReminderSchedule;
@@ -28,6 +51,17 @@ import medichine.mediacationalert.mytherapy.utils.ReminderSchedule;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 31)
 public class PhonePairingTest {
+    @After public void closePhoneRuntime() throws InterruptedException {
+        // Each Robolectric test has a new application and database directory.
+        LinkRuntime runtime = ReflectionHelpers.getStaticField(LinkRuntime.class, "instance");
+        if (runtime == null) return;
+        ScheduledThreadPoolExecutor worker = ReflectionHelpers.getField(runtime, "worker");
+        worker.shutdownNow();
+        assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
+        runtime.protocol.db.close();
+        ReflectionHelpers.setStaticField(LinkRuntime.class, "instance", null);
+    }
+
     @Test public void watchPullAfterPairingGetsOnlyTheBoundAccountsPlans() throws Exception {
         Context app = RuntimeEnvironment.getApplication();
         int boundAccount;
@@ -65,6 +99,100 @@ public class PhonePairingTest {
         } finally {
             service.onDestroy();
         }
+    }
+
+    @Test @Config(qualifiers = "zh-rCN")
+    public void settingsShowsPhoneModelOnlyAfterTheWatchConfirmsAndClearsItOnUnpair() throws Exception {
+        ShadowBuild.setModel("SM-TestPhone");
+        PhoneCompanionService service = Robolectric.buildService(PhoneCompanionService.class).create().get();
+        try (ActivityController<MainActivity> page = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = page.get();
+            ReflectionHelpers.callInstanceMethod(activity, "showAppSettingsDialog");
+            Dialog settings = ShadowDialog.getLatestDialog();
+            TextView row = findText(settings.getWindow().getDecorView(), "配对手表");
+            String summary = "\n" + activity.getString(R.string.watch_settings_summary);
+            assertEquals("配对手表" + summary, row.getText().toString());
+
+            String pair = acceptOnWatch(service);
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals("配对手表" + summary, row.getText().toString());
+            deliver(service, "old-watch", LinkProtocol.object("op", "bound", "id", pair));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals("配对手表（已绑定 SM-TestPhone）" + summary, row.getText().toString());
+
+            CompanionLink.unpair(activity);
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals("配对手表" + summary, row.getText().toString());
+            settings.dismiss();
+        } finally {
+            service.onDestroy();
+        }
+    }
+
+    @Test public void repeatPairingRequiresConsentBeforeSelectingANewWatch() {
+        PhoneCompanionService service = Robolectric.buildService(PhoneCompanionService.class).create().get();
+        String pair = acceptOnWatch(service);
+        deliver(service, "old-watch", LinkProtocol.object("op", "bound", "id", pair));
+        String boundAccount;
+        try (ReminderDatabase db = new ReminderDatabase(service)) {
+            boundAccount = db.getCurrentAccountName();
+            db.setCurrentAccountId(db.addAccount("Other account"));
+        }
+        try (ActivityController<WatchPairingActivity> page = Robolectric.buildActivity(WatchPairingActivity.class).setup()) {
+            WatchPairingActivity activity = page.get();
+            View root = activity.getWindow().getDecorView();
+            AlertDialog prompt = (AlertDialog) ShadowDialog.getLatestDialog();
+            assertTrue(prompt.isShowing());
+            assertTrue(((TextView) prompt.findViewById(android.R.id.message)).getText().toString().contains("Old watch"));
+            prompt.getButton(DialogInterface.BUTTON_NEGATIVE).performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(pair, CompanionLink.pairId(activity));
+            assertEquals("", CompanionLink.pendingId(activity));
+
+            findText(root, activity.getString(R.string.watch_pair_new)).performClick();
+            prompt = (AlertDialog) ShadowDialog.getLatestDialog();
+            prompt.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+            Node next = new Node() {
+                @Override public String getId() { return "new-watch"; }
+                @Override public String getDisplayName() { return "New wearable"; }
+                @Override public boolean isNearby() { return true; }
+            };
+            CapabilityInfo devices = new CapabilityInfo() {
+                @Override public String getName() { return CompanionLink.WATCH_CAPABILITY; }
+                @Override public Set<Node> getNodes() { return Collections.singleton(next); }
+            };
+            ReflectionHelpers.callInstanceMethod(activity, "showDevices",
+                    ReflectionHelpers.ClassParameter.from(CapabilityInfo.class, devices));
+            findText(root, next.getDisplayName()).performClick();
+            assertTrue(CompanionLink.pendingCode(activity).matches("[0-9]{6}"));
+            assertEquals(boundAccount, CompanionLink.pendingAccountName(activity));
+            assertEquals(pair, CompanionLink.pairId(activity));
+            findText(root, activity.getString(R.string.cancel)).performClick();
+            assertEquals("", CompanionLink.pendingId(activity));
+            assertEquals(pair, CompanionLink.pairId(activity));
+        } finally {
+            service.onDestroy();
+        }
+    }
+
+    private static TextView findText(View root, String text) {
+        ArrayList<View> matches = new ArrayList<>();
+        root.findViewsWithText(matches, text, View.FIND_VIEWS_WITH_TEXT);
+        assertEquals(text, 1, matches.size());
+        return (TextView) matches.get(0);
+    }
+
+    private static String acceptOnWatch(PhoneCompanionService service) {
+        int account;
+        try (ReminderDatabase db = new ReminderDatabase(service)) {
+            account = db.getCurrentAccountId();
+        }
+        CompanionLink.requestPair(service, "old-watch", "Old watch", account, "Account");
+        String pair = CompanionLink.pendingId(service);
+        deliver(service, "old-watch", LinkProtocol.object("op", "accept", "id", pair,
+                "code", CompanionLink.pendingCode(service)));
+        return pair;
     }
 
     private static void deliver(PhoneCompanionService service, String node, JSONObject frame) {

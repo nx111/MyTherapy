@@ -68,6 +68,7 @@ final class LinkRuntime {
         return item;
     }
 
+    synchronized boolean confirmed() { return protocol.db.number("confirmed") != 0; }
     synchronized boolean draining() { return protocol.db.number("drain") != 0; }
     synchronized int queued() { return protocol.db.queued(); }
 
