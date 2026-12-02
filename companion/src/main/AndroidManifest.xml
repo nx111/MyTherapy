@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <queries>
+        <!-- The Wearable client discovers the China companion service through PackageManager. -->
+        <package android:name="com.google.android.wearable.app.cn" />
+        <package android:name="com.google.android.gms" />
+    </queries>
+    <application>
+        <service
+            android:name=".CompanionRetryService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+    </application>
+</manifest>

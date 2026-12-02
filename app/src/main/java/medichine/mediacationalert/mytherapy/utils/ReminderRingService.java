@@ -49,6 +49,7 @@ public class ReminderRingService extends Service {
     private Vibrator activeVibrator;
     private boolean foregroundStarted;
     private boolean ringTimedOut;
+    private static volatile String ringingKey;
     private String currentScheduledAt;
     private int[] currentConfirmationReminderIds;
 
@@ -86,6 +87,10 @@ public class ReminderRingService extends Service {
             context.stopService(new Intent(context, ReminderRingService.class));
         } catch (IllegalStateException ignored) {
         }
+    }
+
+    static void stopIfRinging(Context context, String key) {
+        if (key.equals(ringingKey)) stop(context);
     }
 
     public static void silence(Context context, String scheduledAt, long durationMillis) {
@@ -133,6 +138,7 @@ public class ReminderRingService extends Service {
             return START_NOT_STICKY;
         }
         currentScheduledAt = scheduledAt;
+        ringingKey = scheduledAt;
         currentConfirmationReminderIds = intent.getIntArrayExtra(EXTRA_CONFIRMATION_REMINDER_IDS);
         ringTimedOut = false;
         rememberStart(scheduledAt);
@@ -347,6 +353,7 @@ public class ReminderRingService extends Service {
             }
         }
         ringTimedOut = false;
+        ringingKey = null;
         currentScheduledAt = null;
         currentConfirmationReminderIds = null;
         super.onDestroy();

@@ -1,0 +1,86 @@
+package medichine.mediacationalert.mytherapy.companion;
+
+import android.content.Context;
+import org.json.JSONObject;
+
+/** Installation-local pairing and reliable, directional Wear Data Layer delivery. */
+public final class CompanionLink {
+    public static final String ACTION_CHANGED = "medichine.mediacationalert.mytherapy.companion.CHANGED";
+    public static final String PHONE_CAPABILITY = "mytherapy_phone";
+    public static final String WATCH_CAPABILITY = "mytherapy_watch";
+    public static final String MESSAGE_PATH = "/mytherapy/v1";
+
+    private CompanionLink() {}
+
+    private static JSONObject active(Context c) {
+        return LinkRuntime.get(c).identity(false);
+    }
+
+    private static JSONObject pending(Context c) {
+        return LinkRuntime.get(c).identity(true);
+    }
+
+    public static String pairId(Context c) { return active(c).optString("id"); }
+    public static String peerId(Context c) { return active(c).optString("node"); }
+    public static String peerName(Context c) { return active(c).optString("peer"); }
+    public static int accountId(Context c) { return active(c).optInt("account", -1); }
+    public static String accountName(Context c) { return active(c).optString("name"); }
+    public static String pendingCode(Context c) { return pending(c).optString("code"); }
+    public static String pendingAccountName(Context c) { return pending(c).optString("name"); }
+    public static String pendingId(Context c) { return pending(c).optString("id"); }
+    public static boolean isDraining(Context c) { return LinkRuntime.get(c).draining(); }
+    public static int queued(Context c) { return LinkRuntime.get(c).queued(); }
+
+    public static void requestPair(Context c, String nodeId, String nodeName, int accountId, String accountName) {
+        LinkRuntime.get(c).edit(p -> p.request(nodeId, nodeName, accountId, accountName, System.currentTimeMillis()));
+    }
+
+    public static void acceptPair(Context c) { acceptPair(c, pendingId(c)); }
+
+    /** Use the ID captured when rendering a confirmation dialog. */
+    public static void acceptPair(Context c, String displayedId) {
+        LinkRuntime.get(c).edit(p -> p.accept(displayedId));
+    }
+
+    public static void cancelPair(Context c) { cancelPair(c, pendingId(c)); }
+
+    public static void cancelPair(Context c, String displayedId) {
+        LinkRuntime.get(c).edit(p -> {
+            if (p.record("pending").optString("id").equals(displayedId))
+                p.retire("pending", true, System.currentTimeMillis());
+        });
+    }
+
+    public static void unpair(Context c) {
+        LinkRuntime.get(c).unpair();
+    }
+
+    public static void unpairWhenSynced(Context c) { LinkRuntime.get(c).edit(LinkProtocol::drain); }
+
+    /** Hand off one previously journaled watch action during preparation of this binding. */
+    public static boolean sendBeforeUnpair(Context c, String expectedPair, JSONObject action) {
+        boolean[] sent = {false};
+        LinkRuntime.get(c).edit(p -> sent[0] = p.enqueueBeforeUnpair(expectedPair, action));
+        return sent[0];
+    }
+
+    public static void refresh(Context c) { LinkRuntime.get(c).edit(LinkProtocol::refresh); }
+
+    public static void send(Context c, String type, JSONObject payload) {
+        LinkRuntime.get(c).edit(p -> p.enqueue(type, payload));
+    }
+
+    /** For work computed asynchronously, avoid sending after a change of binding/account. */
+    public static boolean sendIfPaired(Context c, String expectedPairId, String type, JSONObject payload) {
+        boolean[] sent = {false};
+        LinkRuntime.get(c).edit(p -> {
+            if (expectedPairId != null && !expectedPairId.isEmpty()
+                    && expectedPairId.equals(p.record("active").optString("id"))
+                    && !(p.watch && p.db.number("drain") != 0)) {
+                p.enqueue(type, payload);
+                sent[0] = true;
+            }
+        });
+        return sent[0];
+    }
+}

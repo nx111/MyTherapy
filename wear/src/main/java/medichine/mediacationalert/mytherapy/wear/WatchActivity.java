@@ -1,0 +1,366 @@
+package medichine.mediacationalert.mytherapy.wear;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.provider.Settings;
+import android.util.Log;
+import android.view.Gravity;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import medichine.mediacationalert.mytherapy.companion.CompanionLink;
+import com.google.android.gms.wearable.CapabilityClient;
+import com.google.android.gms.wearable.Wearable;
+
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+
+public final class WatchActivity extends Activity {
+    private static final int ACCENT = 0xff99e7d3;
+    private static final int SOFT = 0xffb5c6c1;
+    private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm", Locale.US);
+    private static final DateTimeFormatter DAY_TIME = DateTimeFormatter.ofPattern("M月d日 HH:mm", Locale.CHINA);
+
+    private ScrollView scroll;
+    private LinearLayout column;
+    private String selected = "", selectedPair = "";
+    private boolean delay, settings, confirmUnpair, active, loading, invalidated;
+    private int limit = 8;
+    private final Handler handler = new Handler(android.os.Looper.getMainLooper());
+    private final Runnable tick = this::reload;
+    private final BroadcastReceiver updates = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) { reload(); }
+    };
+
+    private static class ViewState {
+        String pair, peer, peerId, account, code, pendingAccount, pendingId;
+        boolean draining;
+        long received;
+        int pending;
+        DoseBook book;
+    }
+
+    @Override protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.CENTER_HORIZONTAL);
+        int inset = Math.round(getResources().getDisplayMetrics().widthPixels * .125f);
+        column.setPadding(inset, dp(32), inset, dp(40));
+        scroll.addView(column);
+        setContentView(scroll);
+        if (saved == null) readIntent(getIntent());
+        else {
+            selected = saved.getString("stamp", "");
+            selectedPair = saved.getString("pair", "");
+            delay = saved.getBoolean("delay");
+            settings = saved.getBoolean("settings");
+        }
+        label("正在读取用药计划", 15, SOFT);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("pair", selectedPair);
+        state.putString("stamp", selected);
+        state.putBoolean("delay", delay);
+        state.putBoolean("settings", settings);
+    }
+    private void readIntent(Intent i) {
+        selected = i.getStringExtra("stamp") == null ? "" : i.getStringExtra("stamp");
+        selectedPair = i.getStringExtra("pair") == null ? "" : i.getStringExtra("pair");
+        delay = i.getBooleanExtra("delay", false);
+        settings = confirmUnpair = false;
+    }
+    @Override protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        setIntent(i);
+        readIntent(i);
+        top();
+        reload();
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        active = true;
+        IntentFilter filter = new IntentFilter(WatchRuntime.CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(updates, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(updates, filter);
+        WatchRuntime.wake(this);
+        reload();
+    }
+    @Override protected void onPause() {
+        active = false;
+        handler.removeCallbacks(tick);
+        unregisterReceiver(updates);
+        super.onPause();
+    }
+
+    private void reload() {
+        if (!active) return;
+        handler.removeCallbacks(tick);
+        if (loading) { invalidated = true; return; }
+        loading = true;
+        WatchRuntime.WORK.execute(() -> {
+            try {
+                ViewState s = new ViewState();
+                s.pair = CompanionLink.pairId(this);
+                s.peer = CompanionLink.peerName(this);
+                s.peerId = CompanionLink.peerId(this);
+                s.account = CompanionLink.accountName(this);
+                s.draining = CompanionLink.isDraining(this);
+                s.pendingId = CompanionLink.pendingId(this);
+                s.code = CompanionLink.pendingCode(this);
+                s.pendingAccount = CompanionLink.pendingAccountName(this);
+                if (!s.pendingId.equals(CompanionLink.pendingId(this))) s.code = "";
+                s.pending = CompanionLink.queued(this);
+                synchronized (WatchStore.class) {
+                    WatchStore store = new WatchStore(this);
+                    s.draining |= store.closing(s.pair);
+                    s.received = store.received(s.pair);
+                    s.pending += WatchRuntime.unsent(store.edits(s.pair));
+                    s.book = store.book(s.pair, System.currentTimeMillis());
+                }
+                runOnUiThread(() -> {
+                    loading = false;
+                    if (!active) return;
+                    render(s);
+                    if (invalidated) { invalidated = false; reload(); }
+                    else handler.postDelayed(tick, 60_000 - System.currentTimeMillis() % 60_000);
+                });
+            } catch (Exception e) {
+                Log.e("WatchView", "Read failed", e);
+                runOnUiThread(() -> {
+                    loading = false;
+                    if (!active) return;
+                    column.removeAllViews();
+                    label("暂时无法读取提醒", 18, Color.WHITE);
+                    button("重试", this::reload);
+                });
+            }
+        });
+    }
+
+    private void render(ViewState s) {
+        int y = scroll.getScrollY();
+        column.removeAllViews();
+        if (!s.pair.equals(selectedPair)) {
+            selected = "";
+            delay = confirmUnpair = false;
+            selectedPair = s.pair;
+        }
+        if (!s.code.isEmpty()) {
+            title("确认配对");
+            label(s.pendingAccount, 16, Color.WHITE);
+            label("核对手机上的配对码", 13, SOFT);
+            label(s.code, 28, ACCENT);
+            button("确认绑定", () -> work(() -> CompanionLink.acceptPair(this, s.pendingId)));
+            button("拒绝", () -> work(() -> CompanionLink.cancelPair(this, s.pendingId)));
+        } else if (s.pair.isEmpty()) {
+            title("连接手机");
+            label("请在手机 MyTherapy 中选择账户并发起手表配对。", 15, SOFT);
+            permissions();
+        } else if (settings || s.draining) {
+            title("连接与提醒");
+            label(s.account + " · " + s.peer, 16, Color.WHITE);
+            TextView connection = label("正在检查手机连接", 13, SOFT);
+            Wearable.getCapabilityClient(this).getCapability(CompanionLink.PHONE_CAPABILITY, CapabilityClient.FILTER_REACHABLE)
+                    .addOnSuccessListener(this, info -> connection.setText(info.getNodes().stream()
+                            .anyMatch(node -> node.getId().equals(s.peerId)) ? "手机已连接" : "手机离线"))
+                    .addOnFailureListener(this, error -> connection.setText("手机连接状态未知"));
+            label(s.draining ? "正在同步并解除绑定" : "已绑定 · 待同步 " + s.pending, 15, ACCENT);
+            label(s.received == 0 ? "正在同步用药计划" : "最近同步 " + format(s.received, DAY_TIME), 13, SOFT);
+            button("立即同步", () -> work(() -> CompanionLink.refresh(this)));
+            permissions();
+            if (!s.draining) {
+                if (confirmUnpair) {
+                    label("待同步操作送达后解除绑定？", 15, Color.WHITE);
+                    button("确认解除绑定", () -> work(() -> {
+                        if (s.pair.equals(CompanionLink.pairId(this))) {
+                            WatchRuntime.reconcile(this);
+                            synchronized (WatchStore.class) {
+                                if (WatchRuntime.unsent(new WatchStore(this).edits(s.pair)) != 0)
+                                    throw new IllegalStateException("Handoff pending");
+                            }
+                            if (s.pair.equals(CompanionLink.pairId(this))) CompanionLink.unpairWhenSynced(this);
+                        }
+                    }));
+                    button("取消", () -> { confirmUnpair = false; reload(); });
+                } else button("解除绑定", () -> { confirmUnpair = true; top(); reload(); });
+                button("返回剂次", this::home);
+            }
+        } else if (s.book.groups.containsKey(selected)) {
+            detail(s, s.book.groups.get(selected));
+        } else {
+            selected = "";
+            title("用药提醒");
+            button(s.account + " · 待同步 " + s.pending, () -> { settings = true; top(); reload(); });
+            if (s.received == 0) {
+                label("正在同步用药计划", 16, SOFT);
+                button("重新同步", () -> work(() -> CompanionLink.refresh(this)));
+            } else if (s.book.groups.isEmpty()) label("未来七天没有提醒", 16, SOFT);
+            else {
+                // Bring actionable overdue groups to the top even if an earlier group is complete.
+                int shown = 0;
+                for (boolean due : new boolean[]{true, false}) {
+                    boolean heading = false;
+                    for (DoseBook.Group group : s.book.groups.values()) {
+                        boolean needsAction = group.doses.stream().anyMatch(d ->
+                                d.phase == DoseBook.Phase.DUE || d.phase == DoseBook.Phase.REVIEW_DUE);
+                        if (due != needsAction || shown >= limit) continue;
+                        if (!heading) { label(due ? "到点剂次" : "近期剂次", 14, ACCENT); heading = true; }
+                        DoseBook.Dose first = group.doses.get(0);
+                        String when = group.today ? format(first.scheduled, CLOCK) : format(first.scheduled, DAY_TIME);
+                        String names = group.doses.size() == 1 ? first.plan.optString("title") : group.doses.size() + " 项用药";
+                        button(when + "  " + names + "\n" + summary(group), () -> {
+                            selected = group.stamp; delay = false; top(); reload();
+                        });
+                        shown++;
+                    }
+                }
+                if (shown < s.book.groups.size()) button("更多剂次", () -> { limit += 8; reload(); });
+            }
+            permissions();
+        }
+        scroll.post(() -> scroll.scrollTo(0, y));
+    }
+
+    private static String format(long at, DateTimeFormatter f) {
+        return f.format(Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault()));
+    }
+    private String phase(DoseBook.Dose d) {
+        switch (d.phase) {
+            case DUE: return "待服药";
+            case SNOOZED: return "延后至 " + format(d.trigger, CLOCK);
+            case TAKEN: return "已服药";
+            case REVIEW_DUE: return "待复核";
+            case REVIEWED: return "已复核";
+            case SKIPPED: return "已跳过";
+            default: return "未到点";
+        }
+    }
+    private String summary(DoseBook.Group group) {
+        java.util.LinkedHashSet<String> phases = new java.util.LinkedHashSet<>();
+        for (DoseBook.Dose d : group.doses) phases.add(phase(d));
+        return String.join(" · ", phases);
+    }
+    private void detail(ViewState s, DoseBook.Group group) {
+        title(format(group.doses.get(0).scheduled, group.today ? CLOCK : DAY_TIME));
+        for (DoseBook.Dose d : group.doses) {
+            label(d.label(), 17, Color.WHITE);
+            label(phase(d), 13, ACCENT);
+        }
+        if (delay) {
+            label("延后多久？", 16, Color.WHITE);
+            for (int minutes : new int[]{10, 20, 30, 60}) actionButton(s, group, "snooze", minutes, minutes + " 分钟");
+            button("返回", () -> { delay = false; top(); reload(); });
+        } else {
+            actionButton(s, group, "review", 0, "已复核");
+            actionButton(s, group, "take", 0, "已服药");
+            actionButton(s, group, "skip", 0, "跳过");
+            if (group.doses.stream().anyMatch(d -> d.allows("snooze", group.today))) {
+                button("延后", () -> { delay = true; top(); reload(); });
+            }
+            button("返回剂次", this::home);
+        }
+    }
+    private void actionButton(ViewState s, DoseBook.Group group, String verb, int minutes, String text) {
+        int[] ids = group.doses.stream().filter(d -> d.allows(verb, group.today)).mapToInt(d -> d.id).toArray();
+        if (ids.length == 0) return;
+        button(text + (ids.length > 1 ? " · " + ids.length + " 项" : ""), () -> {
+            long at = System.currentTimeMillis();
+            delay = false;
+            work(() -> WatchRuntime.click(this, s.pair, group.stamp, verb, minutes, ids, at));
+        });
+    }
+
+    private void permissions() {
+        if (!WatchAlarms.enabled(this)) button("开启提醒通知", () -> {
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED && !getPreferences(0).getBoolean("asked", false)) {
+                getPreferences(0).edit().putBoolean("asked", true).apply();
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+            } else {
+                Intent settings = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                launch(settings);
+            }
+        });
+        if (!WatchAlarms.exact(this)) button("允许准时提醒", () -> launch(
+                new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:" + getPackageName()))));
+    }
+    private void launch(Intent intent) {
+        if (intent.resolveActivity(getPackageManager()) != null) startActivity(intent);
+        else startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+    }
+    private interface Task { void run() throws Exception; }
+    private void work(Task task) {
+        column.setEnabled(false);
+        for (int i = 0; i < column.getChildCount(); i++) column.getChildAt(i).setEnabled(false);
+        WatchRuntime.WORK.execute(() -> {
+            try { task.run(); WatchRuntime.reconcile(this); }
+            catch (Exception e) {
+                Log.e("WatchView", "Action failed", e);
+                runOnUiThread(() -> Toast.makeText(this, "操作未完成，请重试", Toast.LENGTH_SHORT).show());
+            }
+            runOnUiThread(() -> { column.setEnabled(true); reload(); });
+        });
+    }
+
+    private void top() { scroll.scrollTo(0, 0); }
+    private void home() { selected = ""; settings = delay = confirmUnpair = false; top(); reload(); }
+    @Override public void onBackPressed() {
+        if (delay) { delay = false; top(); reload(); }
+        else if (settings || !selected.isEmpty()) home();
+        else super.onBackPressed();
+    }
+
+    private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+    private void title(String text) { label(text, 22, Color.WHITE).setTypeface(Typeface.DEFAULT, Typeface.BOLD); }
+    private TextView label(String text, int size, int color) {
+        TextView v = new TextView(this);
+        v.setGravity(Gravity.CENTER);
+        v.setTextColor(color);
+        v.setTextSize(size);
+        v.setText(text);
+        v.setPadding(dp(3), dp(3), dp(3), dp(3));
+        column.addView(v);
+        return v;
+    }
+    private void button(String text, Runnable run) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(15);
+        b.setMinHeight(dp(48));
+        b.setPadding(dp(8), dp(5), dp(8), dp(5));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xff19362f);
+        bg.setCornerRadius(dp(24));
+        b.setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x448ddac6), bg, null));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(4);
+        column.addView(b, lp);
+        b.setOnClickListener(v -> run.run());
+    }
+}

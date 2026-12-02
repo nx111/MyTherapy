@@ -1,0 +1,27 @@
+<resources>
+    <string-array name="android_wear_capabilities" translatable="false">
+        <item>mytherapy_phone</item>
+    </string-array>
+    <string name="watch_pairing">Paired watch</string>
+    <string name="watch_settings_summary">Pair a watch and sync medication reminders</string>
+    <string name="watch_choose_account">Medication account</string>
+    <string name="watch_account_label">Account · %1$s</string>
+    <string name="watch_choose_device">Choose a watch</string>
+    <string name="watch_start_help">Connect the watch in Galaxy Wearable, then install and open MyTherapy on the watch.</string>
+    <string name="watch_searching">Looking for watches…</string>
+    <string name="watch_none">No available watch found</string>
+    <string name="watch_unavailable">The Wear OS connection is unavailable. Check the watch connection in Galaxy Wearable and try again.</string>
+    <string name="watch_refresh">Refresh</string>
+    <string name="watch_verify">Confirm on the watch</string>
+    <string name="watch_code_help">Open MyTherapy on the watch and confirm that both devices show this code for %1$s.</string>
+    <string name="watch_connected">Connected</string>
+    <string name="watch_offline">Offline · Reminders continue on both devices</string>
+    <string name="watch_queued">Waiting to send from this phone: %1$d</string>
+    <string name="watch_sync">Sync now</string>
+    <string name="watch_unpair">Unpair or change watch</string>
+    <string name="watch_unpair_help">Sync any records from this watch before unpairing. If the watch is lost, you can revoke its access now.</string>
+    <string name="watch_unpair_after_sync">Sync and unpair</string>
+    <string name="watch_revoke">Revoke now</string>
+    <string name="watch_waiting_unpair">Waiting to finish syncing with the watch</string>
+    <string name="watch_repair_after_restore">Pair your watch again to sync the restored account.</string>
+</resources>

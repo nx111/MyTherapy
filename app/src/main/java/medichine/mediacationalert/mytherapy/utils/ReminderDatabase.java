@@ -30,7 +30,7 @@ import medichine.mediacationalert.mytherapy.model.Account;
 import medichine.mediacationalert.mytherapy.R;
 
 public class ReminderDatabase extends SQLiteOpenHelper {
-    private static final int DATABASE_VERSION = 12;
+    private static final int DATABASE_VERSION = 13;
     public static final String DATABASE_NAME = "MedicationDbTab";
     public static final String COMPLETE_CSV_MARKER = "MYTHERAPY_CSV_V2";
     private static final String CSV_NULL = "__MYTHERAPY_NULL__";
@@ -83,6 +83,7 @@ public class ReminderDatabase extends SQLiteOpenHelper {
     private static final String LOG_DOSE = "dose";
     private static final String LOG_SCHEDULED_AT = "scheduled_at";
     private static final String LOG_TAKEN_AT = "taken_at";
+    static final String LOG_TAKEN_MS = "taken_at_ms";
 
     private static final String TABLE_HEALTH_ENTRIES = "HealthEntries";
     private static final String HEALTH_ID = "id";
@@ -151,6 +152,16 @@ public class ReminderDatabase extends SQLiteOpenHelper {
         ensureActiveAccount();
     }
 
+    ReminderDatabase(Context context, int accountId) {
+        super(context, DATABASE_NAME, null, DATABASE_VERSION);
+        mContext = context.getApplicationContext();
+        mCurrentAccountId = accountId;
+    }
+
+    private void publishChange() {
+        PhoneCompanionData.changed(mContext, mCurrentAccountId);
+    }
+
     @Override
     public void onCreate(SQLiteDatabase db) {
         createAccountTable(db);
@@ -158,6 +169,7 @@ public class ReminderDatabase extends SQLiteOpenHelper {
         createStockTable(db);
         createStockHistoryTable(db);
         createIntakeLogTable(db);
+        ReminderOccurrenceState.create(db);
         createHealthEntryTable(db);
         createLabTestTables(db);
         ensureDefaultAccount(db);
@@ -214,6 +226,11 @@ public class ReminderDatabase extends SQLiteOpenHelper {
         }
         if (oldVersion < 12) {
             db.delete(TABLE_STOCK_HISTORY, null, null);
+        }
+        if (oldVersion < 13) {
+            addColumnIfMissing(db, TABLE_INTAKE_LOGS, LOG_TAKEN_MS, LOG_TAKEN_MS + " INTEGER");
+            ReminderOccurrenceState.create(db);
+            ReminderOccurrenceState.migrate(mContext, db);
         }
     }
 
@@ -349,7 +366,7 @@ public class ReminderDatabase extends SQLiteOpenHelper {
                 + LOG_TITLE + " TEXT NOT NULL,"
                 + LOG_DOSE + " REAL NOT NULL,"
                 + LOG_SCHEDULED_AT + " TEXT NOT NULL,"
-                + LOG_TAKEN_AT + " TEXT NOT NULL,"
+                + LOG_TAKEN_AT + " TEXT NOT NULL," + LOG_TAKEN_MS + " INTEGER,"
                 + "UNIQUE(" + LOG_REMINDER_ID + "," + LOG_SCHEDULED_AT + ")"
                 + ")";
         db.execSQL(sql);
@@ -430,6 +447,7 @@ public class ReminderDatabase extends SQLiteOpenHelper {
         SQLiteDatabase db = this.getWritableDatabase();
         long ID = db.insert(TABLE_REMINDERS, null, toReminderValues(reminder));
         db.close();
+        if (ID != -1) publishChange();
         return (int) ID;
     }
 
@@ -621,24 +639,39 @@ public class ReminderDatabase extends SQLiteOpenHelper {
 
     public int updateReminder(Reminder reminder) {
         SQLiteDatabase db = this.getWritableDatabase();
-        return db.update(TABLE_REMINDERS, toReminderValues(reminder),
+        int count = db.update(TABLE_REMINDERS, toReminderValues(reminder),
                 accountSelection(KEY_ACCOUNT_ID, KEY_ID + "=?"),
                 accountArgs(String.valueOf(reminder.getID())));
+        if (count > 0) publishChange();
+        return count;
     }
 
     public void deleteReminder(Reminder reminder) {
         SQLiteDatabase db = this.getWritableDatabase();
-        db.delete(TABLE_REMINDERS, accountSelection(KEY_ACCOUNT_ID, KEY_ID + "=?"),
-                accountArgs(String.valueOf(reminder.getID())));
-        db.close();
+        db.beginTransaction();
+        try {
+            int count = db.delete(TABLE_REMINDERS, accountSelection(KEY_ACCOUNT_ID, KEY_ID + "=?"),
+                    accountArgs(String.valueOf(reminder.getID())));
+            if (count > 0) {
+                // Keep ownership for a dose recorded on the watch before deletion.
+                ReminderOccurrenceState.set(this, reminder.getID(), "", ReminderOccurrenceState.RESET,
+                        System.currentTimeMillis());
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        publishChange();
     }
 
     public int setActiveForTitle(String title, boolean active) {
         SQLiteDatabase db = this.getWritableDatabase();
         ContentValues values = new ContentValues();
         values.put(KEY_ACTIVE, active ? "true" : "false");
-        return db.update(TABLE_REMINDERS, values, accountSelection(KEY_ACCOUNT_ID, KEY_TITLE + "=?"),
+        int count = db.update(TABLE_REMINDERS, values, accountSelection(KEY_ACCOUNT_ID, KEY_TITLE + "=?"),
                 accountArgs(normalizeTitle(title)));
+        if (count > 0) publishChange();
+        return count;
     }
 
     public void updateMedicineInfo(String oldTitle, String newTitle, String spec, double stockAlertThreshold,
@@ -674,6 +707,7 @@ public class ReminderDatabase extends SQLiteOpenHelper {
         } finally {
             db.endTransaction();
         }
+        publishChange();
     }
 
     public void addStockBatch(String title, double quantity) {
@@ -767,17 +801,22 @@ public class ReminderDatabase extends SQLiteOpenHelper {
 
     public long getReminderTakenAtMillis(int reminderId, String scheduledAt) {
         SQLiteDatabase db = this.getReadableDatabase();
-        Cursor cursor = db.query(TABLE_INTAKE_LOGS, new String[]{LOG_TAKEN_AT},
+        Cursor cursor = db.query(TABLE_INTAKE_LOGS, new String[]{LOG_TAKEN_AT, LOG_TAKEN_MS},
                 LOG_REMINDER_ID + "=? AND " + LOG_SCHEDULED_AT + "=? AND " + LOG_ACCOUNT_ID + "=?",
                 new String[]{String.valueOf(reminderId), scheduledAt, accountIdText()}, null, null, null, "1");
         if (!cursor.moveToFirst()) {
             cursor.close();
             return 0L;
         }
-        String takenAt = cursor.getString(cursor.getColumnIndexOrThrow(LOG_TAKEN_AT));
+        long takenAt = cursor.isNull(1) ? parseTakenAt(cursor.getString(0)) : cursor.getLong(1);
         cursor.close();
+        return takenAt;
+    }
+
+    static long parseTakenAt(String takenAt) {
         try {
-            return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).parse(takenAt).getTime();
+            String format = takenAt.contains(".") ? "yyyy-MM-dd HH:mm:ss.SSS" : "yyyy-MM-dd HH:mm:ss";
+            return new SimpleDateFormat(format, Locale.US).parse(takenAt).getTime();
         } catch (ParseException e) {
             return 0L;
         }
@@ -797,6 +836,7 @@ public class ReminderDatabase extends SQLiteOpenHelper {
         values.put(LOG_SCHEDULED_AT, scheduledAt);
         values.put(LOG_TAKEN_AT, takenAt == null || takenAt.length() == 0 ? nowText() : takenAt);
         long id = db.insertWithOnConflict(TABLE_INTAKE_LOGS, null, values, SQLiteDatabase.CONFLICT_IGNORE);
+        if (id != -1) publishChange();
         return id != -1;
     }
 
@@ -991,6 +1031,7 @@ public class ReminderDatabase extends SQLiteOpenHelper {
             throw new IOException("Invalid MyTherapy complete CSV");
         }
 
+        PhoneCompanionData.beforeDatabaseReplacement(mContext);
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         int importedRows = 0;
@@ -1041,6 +1082,7 @@ public class ReminderDatabase extends SQLiteOpenHelper {
         } finally {
             db.endTransaction();
         }
+        PhoneCompanionData.publish(mContext);
         return importedRows;
     }
 
@@ -1275,60 +1317,113 @@ public class ReminderDatabase extends SQLiteOpenHelper {
             return new ConfirmResult(false, mContext.getString(R.string.no_reminders_selected), 0);
         }
 
-        List<Reminder> stockAlertReminders = new ArrayList<>();
-        ConfirmResult result;
-        SQLiteDatabase db = this.getWritableDatabase();
+        List<Integer> changed = applyOccurrenceAction(reminderIds, scheduledAt, "take", System.currentTimeMillis(),
+                0L, Collections.emptyMap());
+        int count = changed.size();
+        return new ConfirmResult(true, count == 0 ? mContext.getString(R.string.already_confirmed)
+                : mContext.getString(R.string.confirmed_doses, count), count);
+    }
+
+    static final class DoseItem {
+        final String title;
+        final double dose;
+
+        DoseItem(String title, double dose) {
+            this.title = title;
+            this.dose = dose;
+        }
+    }
+
+    List<Integer> applyOccurrenceAction(List<Integer> reminderIds, String scheduledAt, String action,
+                                        long at, long until, Map<Integer, DoseItem> captured) {
+        List<Reminder> stockAlerts = new ArrayList<>();
+        List<Integer> changed = new ArrayList<>();
+        SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
-            List<Reminder> remindersToConfirm = new ArrayList<>();
-            Map<String, Double> requiredByTitle = new LinkedHashMap<>();
-
-            for (Integer reminderId : reminderIds) {
-                Reminder reminder = getReminder(reminderId);
-                if (reminder == null
-                        || !ReminderSchedule.hasOccurrenceAt(reminder, scheduledAt)
-                        || isReminderTaken(reminder.getID(), scheduledAt)) {
+            for (int id : new java.util.LinkedHashSet<>(reminderIds)) {
+                Reminder plan = getReminder(id);
+                DoseItem item = captured.get(id);
+                if (plan == null) {
+                    long deletedAt = ReminderOccurrenceState.get(this, id, "", ReminderOccurrenceState.RESET);
+                    if (item == null || at > deletedAt) continue;
+                } else if (item == null && !ReminderSchedule.hasOccurrenceAt(plan, scheduledAt)) {
                     continue;
                 }
-
-                remindersToConfirm.add(reminder);
-                String title = normalizeTitle(reminder.getTitle());
-                double current = requiredByTitle.containsKey(title) ? requiredByTitle.get(title) : 0;
-                requiredByTitle.put(title, current + reminder.getDose());
-            }
-
-            if (remindersToConfirm.isEmpty()) {
-                db.setTransactionSuccessful();
-                result = new ConfirmResult(true, mContext.getString(R.string.already_confirmed), 0);
-            } else {
-                for (Map.Entry<String, Double> entry : requiredByTitle.entrySet()) {
-                    consumeStock(db, entry.getKey(), entry.getValue());
+                if (at <= ReminderOccurrenceState.get(this, id, scheduledAt, ReminderOccurrenceState.RESET)
+                        || ReminderOccurrenceState.isIgnored(this, id, scheduledAt)) continue;
+                boolean taken = isReminderTaken(id, scheduledAt);
+                switch (action) {
+                    case "take":
+                        if (taken) {
+                            long recordedAt = getReminderTakenAtMillis(id, scheduledAt);
+                            if (at >= recordedAt && recordedAt > 0) continue;
+                            ContentValues earlier = intakeTime(at);
+                            db.update(TABLE_INTAKE_LOGS, earlier,
+                                    accountSelection(LOG_ACCOUNT_ID, LOG_REMINDER_ID + "=? AND " + LOG_SCHEDULED_AT + "=?"),
+                                    accountArgs(String.valueOf(id), scheduledAt));
+                        } else {
+                            if (item == null) item = new DoseItem(plan.getTitle(), plan.getDose());
+                            recordIntake(db, id, scheduledAt, item, at);
+                            ReminderOccurrenceState.set(this, id, scheduledAt, ReminderOccurrenceState.SNOOZE, 0);
+                            if (plan != null && normalizeTitle(plan.getTitle()).equals(normalizeTitle(item.title))) {
+                                stockAlerts.add(plan);
+                            }
+                        }
+                        if (!ReminderOccurrenceState.isConfirmationAcknowledged(this, id, scheduledAt)
+                                && scheduledAt.startsWith(ReminderSchedule.formatDate(Calendar.getInstance()) + " ")) {
+                            long scheduledMillis = ReminderSchedule.parseScheduledAt(scheduledAt).getTimeInMillis();
+                            ReminderOccurrenceState.markConfirmationPending(this, id, scheduledAt,
+                                    ReminderSchedule.reviewDueAtMillis(scheduledMillis, at));
+                        }
+                        break;
+                    case "review":
+                        if (!taken || ReminderOccurrenceState.isConfirmationAcknowledged(this, id, scheduledAt)) continue;
+                        ReminderOccurrenceState.set(this, id, scheduledAt, ReminderOccurrenceState.REVIEW, at);
+                        ReminderOccurrenceState.clearConfirmationPending(this, id, scheduledAt);
+                        break;
+                    case "skip":
+                        if (taken) continue;
+                        ReminderOccurrenceState.set(this, id, scheduledAt, ReminderOccurrenceState.SKIP, at);
+                        ReminderOccurrenceState.set(this, id, scheduledAt, ReminderOccurrenceState.SNOOZE, 0);
+                        break;
+                    case "snooze":
+                        if (taken || at <= ReminderOccurrenceState.get(this, id, scheduledAt,
+                                ReminderOccurrenceState.SNOOZE_AT)) continue;
+                        ReminderOccurrenceState.set(this, id, scheduledAt, ReminderOccurrenceState.SNOOZE_AT, at);
+                        ReminderOccurrenceState.set(this, id, scheduledAt, ReminderOccurrenceState.SNOOZE, until);
+                        break;
+                    default:
+                        throw new IllegalArgumentException("Unknown occurrence action");
                 }
-
-                String takenAt = nowText();
-                for (Reminder reminder : remindersToConfirm) {
-                    ContentValues values = new ContentValues();
-                    values.put(LOG_ACCOUNT_ID, mCurrentAccountId);
-                    values.put(LOG_REMINDER_ID, reminder.getID());
-                    values.put(LOG_TITLE, normalizeTitle(reminder.getTitle()));
-                    values.put(LOG_DOSE, reminder.getDose());
-                    values.put(LOG_SCHEDULED_AT, scheduledAt);
-                    values.put(LOG_TAKEN_AT, takenAt);
-                    db.insertWithOnConflict(TABLE_INTAKE_LOGS, null, values, SQLiteDatabase.CONFLICT_IGNORE);
-                    ReminderOccurrenceState.clearConfirmation(mContext, reminder.getID(), scheduledAt);
-                }
-
-                stockAlertReminders.addAll(remindersToConfirm);
-                db.setTransactionSuccessful();
-                result = new ConfirmResult(true,
-                        mContext.getString(R.string.confirmed_doses, remindersToConfirm.size()),
-                        remindersToConfirm.size());
+                changed.add(id);
             }
+            db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
         }
-        notifyLowStockIfNeeded(stockAlertReminders);
-        return result;
+        if (!changed.isEmpty()) publishChange();
+        notifyLowStockIfNeeded(stockAlerts);
+        return changed;
+    }
+
+    private void recordIntake(SQLiteDatabase db, int id, String scheduledAt, DoseItem item, long at) {
+        ContentValues values = intakeTime(at);
+        values.put(LOG_ACCOUNT_ID, mCurrentAccountId);
+        values.put(LOG_REMINDER_ID, id);
+        values.put(LOG_TITLE, normalizeTitle(item.title));
+        values.put(LOG_DOSE, item.dose);
+        values.put(LOG_SCHEDULED_AT, scheduledAt);
+        db.insertOrThrow(TABLE_INTAKE_LOGS, null, values);
+        consumeStock(db, item.title, item.dose);
+    }
+
+    private ContentValues intakeTime(long at) {
+        ContentValues values = new ContentValues();
+        values.put(LOG_TAKEN_MS, at);
+        values.put(LOG_TAKEN_AT, new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                .format(new java.util.Date(at)));
+        return values;
     }
 
     public ConfirmResult setReminderTakenStatus(int reminderId, String scheduledAt, boolean taken) {
@@ -1348,16 +1443,10 @@ public class ReminderDatabase extends SQLiteOpenHelper {
                     db.setTransactionSuccessful();
                     result = new ConfirmResult(true, mContext.getString(R.string.already_confirmed), 0);
                 } else {
-                    consumeStock(db, reminder.getTitle(), reminder.getDose());
-                    ContentValues values = new ContentValues();
-                    values.put(LOG_ACCOUNT_ID, mCurrentAccountId);
-                    values.put(LOG_REMINDER_ID, reminder.getID());
-                    values.put(LOG_TITLE, normalizeTitle(reminder.getTitle()));
-                    values.put(LOG_DOSE, reminder.getDose());
-                    values.put(LOG_SCHEDULED_AT, scheduledAt);
-                    values.put(LOG_TAKEN_AT, nowText());
-                    db.insertWithOnConflict(TABLE_INTAKE_LOGS, null, values, SQLiteDatabase.CONFLICT_IGNORE);
-                    ReminderOccurrenceState.clearConfirmation(mContext, reminder.getID(), scheduledAt);
+                    recordIntake(db, reminderId, scheduledAt, new DoseItem(reminder.getTitle(), reminder.getDose()),
+                            System.currentTimeMillis());
+                    ReminderOccurrenceState.set(this, reminderId, scheduledAt, ReminderOccurrenceState.SKIP, 0);
+                    ReminderOccurrenceState.set(this, reminderId, scheduledAt, ReminderOccurrenceState.SNOOZE, 0);
                     shouldCheckStockAlert = true;
                     db.setTransactionSuccessful();
                     result = new ConfirmResult(true, mContext.getString(R.string.taken), 1);
@@ -1370,7 +1459,10 @@ public class ReminderDatabase extends SQLiteOpenHelper {
                     db.delete(TABLE_INTAKE_LOGS,
                             LOG_ID + "=? AND " + LOG_ACCOUNT_ID + "=?",
                             new String[]{String.valueOf(existingLog.id), accountIdText()});
-                    ReminderOccurrenceState.clearConfirmation(mContext, reminder.getID(), scheduledAt);
+                    ReminderOccurrenceState.clearConfirmationPending(this, reminderId, scheduledAt);
+                    ReminderOccurrenceState.set(this, reminderId, scheduledAt, ReminderOccurrenceState.REVIEW, 0);
+                    ReminderOccurrenceState.set(this, reminderId, scheduledAt, ReminderOccurrenceState.RESET,
+                            System.currentTimeMillis());
                     restoreStock(db, existingLog.title, existingLog.dose);
                     db.setTransactionSuccessful();
                     result = new ConfirmResult(true, mContext.getString(R.string.not_taken), 1);
@@ -1379,6 +1471,7 @@ public class ReminderDatabase extends SQLiteOpenHelper {
         } finally {
             db.endTransaction();
         }
+        if (result.confirmedCount > 0) publishChange();
         if (shouldCheckStockAlert) {
             notifyLowStockIfNeeded(reminder);
         }
@@ -1551,7 +1644,7 @@ public class ReminderDatabase extends SQLiteOpenHelper {
         values.put(STOCK_ORIGINAL_QUANTITY, amount);
         values.put(STOCK_REMAINING_QUANTITY, amount);
         values.put(STOCK_CREATED_AT, nowText());
-        db.insert(TABLE_STOCK_BATCHES, null, values);
+        db.insertOrThrow(TABLE_STOCK_BATCHES, null, values);
     }
 
     private void recordStockChange(SQLiteDatabase db, String title, double quantityDelta) {
@@ -1856,6 +1949,7 @@ public class ReminderDatabase extends SQLiteOpenHelper {
                 TABLE_STOCK_BATCHES,
                 TABLE_STOCK_HISTORY,
                 TABLE_INTAKE_LOGS,
+                ReminderOccurrenceState.TABLE,
                 TABLE_HEALTH_ENTRIES,
                 TABLE_LAB_ITEMS,
                 TABLE_LAB_RESULTS

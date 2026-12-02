@@ -4,8 +4,10 @@ import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.TimeZone;
 
 public class ReminderSchedule {
     private static final long MIL_DAY = 86400000L;
@@ -22,7 +24,7 @@ public class ReminderSchedule {
     public static Calendar parseDate(String date) {
         Calendar calendar = Calendar.getInstance();
         try {
-            calendar.setTime(DATE_FORMAT.parse(date));
+            calendar.setTime(parseInZone(DATE_FORMAT, date, calendar.getTimeZone()));
         } catch (ParseException e) {
             return startOfDay(calendar);
         }
@@ -32,7 +34,7 @@ public class ReminderSchedule {
     public static Calendar parseScheduledAt(String scheduledAt) {
         Calendar calendar = Calendar.getInstance();
         try {
-            calendar.setTime(DATE_TIME_FORMAT.parse(scheduledAt));
+            calendar.setTime(parseInZone(DATE_TIME_FORMAT, scheduledAt, calendar.getTimeZone()));
         } catch (ParseException e) {
             return calendar;
         }
@@ -44,7 +46,7 @@ public class ReminderSchedule {
     public static Calendar parseDateTime(String date, String time) {
         Calendar calendar = Calendar.getInstance();
         try {
-            calendar.setTime(DATE_TIME_FORMAT.parse(date + " " + time));
+            calendar.setTime(parseInZone(DATE_TIME_FORMAT, date + " " + time, calendar.getTimeZone()));
         } catch (ParseException e) {
             return calendar;
         }
@@ -54,11 +56,25 @@ public class ReminderSchedule {
     }
 
     public static String format(Calendar calendar) {
-        return DATE_TIME_FORMAT.format(calendar.getTime());
+        return formatInZone(DATE_TIME_FORMAT, calendar);
     }
 
     public static String formatDate(Calendar calendar) {
-        return DATE_FORMAT.format(calendar.getTime());
+        return formatInZone(DATE_FORMAT, calendar);
+    }
+
+    private static Date parseInZone(SimpleDateFormat formatter, String text, TimeZone zone) throws ParseException {
+        synchronized (formatter) {
+            formatter.setTimeZone(zone);
+            return formatter.parse(text);
+        }
+    }
+
+    private static String formatInZone(SimpleDateFormat formatter, Calendar calendar) {
+        synchronized (formatter) {
+            formatter.setTimeZone(calendar.getTimeZone());
+            return formatter.format(calendar.getTime());
+        }
     }
 
     public static long repeatMillis(Reminder reminder) {
@@ -109,6 +125,11 @@ public class ReminderSchedule {
     }
 
     public static List<Calendar> occurrencesBetween(Reminder reminder, long startMillis, long endMillis) {
+        return occurrencesBetween(reminder, startMillis, endMillis, false);
+    }
+
+    private static List<Calendar> occurrencesBetween(Reminder reminder, long startMillis, long endMillis,
+                                                      boolean firstMatchingDayOnly) {
         ArrayList<Calendar> occurrences = new ArrayList<>();
         Calendar planDate = parseDate(reminder.getDate());
         Calendar rangeEndDate = Calendar.getInstance();
@@ -121,6 +142,14 @@ public class ReminderSchedule {
             endDate = rangeEndDate;
         }
         List<String> times = doseTimes(reminder);
+        Calendar rangeStart = Calendar.getInstance();
+        rangeStart.setTimeInMillis(startMillis);
+        long firstDay = startOfDay(rangeStart).getTimeInMillis();
+        if ("true".equals(reminder.getRepeat())) {
+            while (planDate.getTimeInMillis() < firstDay && !planDate.after(endDate)) {
+                advance(planDate, reminder.getRepeatType());
+            }
+        }
 
         while (planDate.getTimeInMillis() <= endDate.getTimeInMillis()) {
             for (String time : times) {
@@ -130,7 +159,7 @@ public class ReminderSchedule {
                     occurrences.add(occurrence);
                 }
             }
-            if (!"true".equals(reminder.getRepeat())) {
+            if (!"true".equals(reminder.getRepeat()) || (firstMatchingDayOnly && !occurrences.isEmpty())) {
                 break;
             }
             advance(planDate, reminder.getRepeatType());
@@ -139,7 +168,8 @@ public class ReminderSchedule {
     }
 
     public static Calendar nextOccurrenceAfter(Reminder reminder, long afterMillis) {
-        List<Calendar> occurrences = occurrencesBetween(reminder, afterMillis, searchEndMillis(reminder, afterMillis));
+        List<Calendar> occurrences = occurrencesBetween(reminder, afterMillis,
+                searchEndMillis(reminder, afterMillis), true);
         Calendar next = null;
         for (Calendar occurrence : occurrences) {
             if (occurrence.getTimeInMillis() >= afterMillis
@@ -150,9 +180,14 @@ public class ReminderSchedule {
         return next;
     }
 
-    public static Calendar currentOccurrence(Reminder reminder, ReminderDatabase database) {
+    public static Calendar currentOccurrence(Reminder reminder) {
         Calendar next = nextOccurrenceAfter(reminder, System.currentTimeMillis());
         return next == null ? parse(reminder) : next;
+    }
+
+    public static long reviewDueAtMillis(long scheduledAt, long takenAt) {
+        if (takenAt <= 0) return 0;
+        return takenAt < scheduledAt ? scheduledAt : takenAt + 20L * 60_000L;
     }
 
     public static boolean hasOccurrenceAt(Reminder reminder, String scheduledAt) {
@@ -176,8 +211,7 @@ public class ReminderSchedule {
             return sameDate(startDate, scheduled);
         }
         if ("Week".equals(reminder.getRepeatType())) {
-            long diffDays = (startOfDay(scheduled).getTimeInMillis() - startDate.getTimeInMillis()) / MIL_DAY;
-            return diffDays >= 0 && diffDays % 7 == 0;
+            return startDate.get(Calendar.DAY_OF_WEEK) == scheduled.get(Calendar.DAY_OF_WEEK);
         } else if ("Month".equals(reminder.getRepeatType())) {
             Calendar cursor = (Calendar) startDate.clone();
             while (cursor.getTimeInMillis() <= scheduled.getTimeInMillis()) {

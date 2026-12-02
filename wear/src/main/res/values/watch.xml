@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">MyTherapy</string>
+    <string-array name="android_wear_capabilities" translatable="false">
+        <item>mytherapy_watch</item>
+    </string-array>
+    <style name="WatchTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:colorAccent">#8DE1CC</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

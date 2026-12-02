@@ -51,6 +51,7 @@ public class MyTherapyBackupManager {
             byte[] buffer = new byte[8192];
             while ((entry = zip.getNextEntry()) != null) {
                 File target = safeTarget(tempDir, entry.getName());
+                if (isDeviceLinkFile(tempDir, target)) continue;
                 if (entry.isDirectory()) {
                     if (!target.mkdirs() && !target.exists()) {
                         throw new IOException("Cannot create directory " + target);
@@ -83,15 +84,28 @@ public class MyTherapyBackupManager {
         }
 
         File dataDir = new File(context.getApplicationInfo().dataDir);
+        if (new File(tempDir, "databases").isDirectory()) {
+            PhoneCompanionData.beforeDatabaseReplacement(context);
+        }
         for (String dirName : BACKUP_DIRS) {
             File restoredDir = new File(tempDir, dirName);
             File targetDir = new File(dataDir, dirName);
             if (restoredDir.exists()) {
-                deleteRecursively(targetDir);
+                if ("no_backup".equals(dirName)) {
+                    File[] localFiles = targetDir.listFiles();
+                    if (localFiles != null) {
+                        for (File local : localFiles) {
+                            if (!isDeviceLinkFile(dataDir, local)) deleteRecursively(local);
+                        }
+                    }
+                } else {
+                    deleteRecursively(targetDir);
+                }
                 copyRecursively(restoredDir, targetDir);
             }
         }
         deleteRecursively(tempDir);
+        PhoneCompanionData.publish(context);
         return files;
     }
 
@@ -102,6 +116,9 @@ public class MyTherapyBackupManager {
     }
 
     private int addFile(ZipOutputStream zip, File file, String entryName) throws IOException {
+        if (entryName.startsWith("no_backup/") && deviceLinkName(entryName.substring("no_backup/".length()))) {
+            return 0;
+        }
         if (file.isDirectory()) {
             File[] children = file.listFiles();
             if (children == null || children.length == 0) {
@@ -126,6 +143,16 @@ public class MyTherapyBackupManager {
         }
         zip.closeEntry();
         return 1;
+    }
+
+    private boolean isDeviceLinkFile(File root, File target) throws IOException {
+        File file = target.getCanonicalFile();
+        return new File(root, "no_backup").getCanonicalFile().equals(file.getParentFile())
+                && deviceLinkName(file.getName());
+    }
+
+    private boolean deviceLinkName(String name) {
+        return name.equals("companion-v1.db") || name.startsWith("companion-v1.db-");
     }
 
     private File safeTarget(File root, String entryName) throws IOException {

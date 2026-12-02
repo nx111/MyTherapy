@@ -1,0 +1,157 @@
+package medichine.mediacationalert.mytherapy.wear;
+
+import android.app.AlarmManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
+import android.net.Uri;
+import android.os.Build;
+import android.service.notification.StatusBarNotification;
+
+import java.util.HashMap;
+import java.util.Map;
+
+final class WatchAlarms {
+    static final String CHANNEL = "doses";
+    private static final int DOSE = 11;
+    private static final int PAIR = 12;
+    private static final int IMMUTABLE = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+
+    static boolean exact(Context c) {
+        return Build.VERSION.SDK_INT < 31 || c.getSystemService(AlarmManager.class).canScheduleExactAlarms();
+    }
+
+    private static PendingIntent timer(Context c, int id) {
+        return PendingIntent.getBroadcast(c, id, new Intent(c, WatchReceiver.class), IMMUTABLE);
+    }
+
+    static void schedule(Context c, long next) {
+        AlarmManager alarms = c.getSystemService(AlarmManager.class);
+        PendingIntent exact = timer(c, 1), fallback = timer(c, 2);
+        if (next == 0) {
+            alarms.cancel(exact);
+            alarms.cancel(fallback);
+            return;
+        }
+        // Keep an independent inexact alarm: revoking exact access kills the process and deletes exact alarms.
+        alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, fallback);
+        if (exact(c)) {
+            try {
+                alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, exact);
+            } catch (SecurityException ignored) {
+                // Permission can be revoked between the check and the call.
+            }
+        }
+    }
+
+    static void channel(Context c) {
+        NotificationChannel channel = new NotificationChannel(CHANNEL, "服药提醒", NotificationManager.IMPORTANCE_HIGH);
+        channel.enableVibration(true);
+        channel.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+                new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build());
+        c.getSystemService(NotificationManager.class).createNotificationChannel(channel);
+    }
+
+    static boolean enabled(Context c) {
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
+        NotificationChannel channel = nm.getNotificationChannel(CHANNEL);
+        return nm.areNotificationsEnabled() && (channel == null || channel.getImportance() != NotificationManager.IMPORTANCE_NONE);
+    }
+
+    private static PendingIntent open(Context c, String pair, String stamp, boolean snooze) {
+        Intent open = new Intent(c, WatchActivity.class)
+                .setData(new Uri.Builder().scheme("mytherapy").authority("watch").appendPath(pair).appendPath(stamp)
+                        .appendPath(snooze ? "delay" : "detail").build())
+                .putExtra("pair", pair).putExtra("stamp", stamp).putExtra("delay", snooze);
+        return PendingIntent.getActivity(c, 0, open, IMMUTABLE);
+    }
+
+    private static PendingIntent operation(Context c, String pair, DoseBook.Group group, DoseBook.Phase phase, String verb) {
+        int[] ids = group.doses.stream().filter(d -> d.phase == phase).mapToInt(d -> d.id).toArray();
+        Intent intent = new Intent(c, WatchReceiver.class).setAction(WatchReceiver.ACTION)
+                .setData(new Uri.Builder().scheme("mytherapy").authority("action").appendPath(pair)
+                        .appendPath(group.stamp).appendPath(verb).appendPath(java.util.Arrays.toString(ids)).build())
+                .putExtra("pair", pair).putExtra("stamp", group.stamp).putExtra("verb", verb).putExtra("ids", ids);
+        return PendingIntent.getBroadcast(c, 0, intent, IMMUTABLE);
+    }
+
+    static void display(Context c, String pair, DoseBook book) {
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
+        SharedPreferences shown = c.getSharedPreferences("watch_notifications", Context.MODE_PRIVATE);
+        Map<String, String> active = new HashMap<>();
+        channel(c);
+        if (enabled(c)) {
+            for (DoseBook.Group group : book.groups.values()) {
+                for (DoseBook.Phase phase : new DoseBook.Phase[]{DoseBook.Phase.DUE, DoseBook.Phase.REVIEW_DUE}) {
+                    StringBuilder body = new StringBuilder();
+                    StringBuilder membership = new StringBuilder();
+                    for (DoseBook.Dose dose : group.doses) {
+                        if (dose.phase != phase) continue;
+                        if (body.length() > 0) body.append("\n");
+                        body.append(dose.label());
+                        membership.append(dose.id).append('/').append(dose.trigger).append(',');
+                    }
+                    if (body.length() == 0) continue;
+                    String tag = pair + "|" + group.stamp + "|" + phase.name();
+                    String fingerprint = membership + body.toString();
+                    active.put(tag, fingerprint);
+                    // A dismissed alert stays dismissed until the due group changes.
+                    if (fingerprint.equals(shown.getString(tag, ""))) continue;
+                    String title = group.stamp.substring(group.stamp.indexOf(' ') + 1)
+                            + (phase == DoseBook.Phase.DUE ? "  该服药了" : "  请复核服药");
+                    Notification.Builder note = new Notification.Builder(c, CHANNEL)
+                            .setSmallIcon(R.drawable.ic_dose).setContentTitle(title).setContentText(body)
+                            .setStyle(new Notification.BigTextStyle().bigText(body)).setLocalOnly(true)
+                            .setCategory(Notification.CATEGORY_ALARM).setVisibility(Notification.VISIBILITY_PRIVATE)
+                            .setOnlyAlertOnce(true).setContentIntent(open(c, pair, group.stamp, false));
+                    if (phase == DoseBook.Phase.DUE) {
+                        note.addAction(R.drawable.ic_dose, "已服药", operation(c, pair, group, phase, "take"))
+                                .addAction(R.drawable.ic_dose, "跳过", operation(c, pair, group, phase, "skip"))
+                                .addAction(R.drawable.ic_dose, "延后", open(c, pair, group.stamp, true));
+                    } else {
+                        note.addAction(R.drawable.ic_dose, "已复核", operation(c, pair, group, phase, "review"));
+                    }
+                    nm.notify(tag, DOSE, note.build());
+                }
+            }
+        }
+        for (StatusBarNotification old : nm.getActiveNotifications()) {
+            if (old.getId() == DOSE && !active.containsKey(old.getTag())) nm.cancel(old.getTag(), DOSE);
+        }
+        if (!shown.getAll().equals(active)) {
+            SharedPreferences.Editor edit = shown.edit().clear();
+            for (Map.Entry<String, String> entry : active.entrySet()) edit.putString(entry.getKey(), entry.getValue());
+            edit.apply();
+        }
+    }
+
+    static void pairing(Context c, String code) {
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
+        if (code.isEmpty()) {
+            nm.cancel(PAIR);
+            return;
+        }
+        if (!nm.areNotificationsEnabled()) return;
+        nm.createNotificationChannel(new NotificationChannel("pairing", "配对请求", NotificationManager.IMPORTANCE_DEFAULT));
+        nm.notify(PAIR, new Notification.Builder(c, "pairing").setSmallIcon(R.drawable.ic_dose)
+                .setContentTitle("手机请求配对").setContentText("打开核对配对码")
+                .setContentIntent(open(c, "", "", false)).setLocalOnly(true).setOnlyAlertOnce(true)
+                .setVisibility(Notification.VISIBILITY_PRIVATE).build());
+    }
+
+    static void clear(Context c) {
+        schedule(c, 0);
+        c.getSystemService(NotificationManager.class).cancelAll();
+        forgetDisplayed(c);
+    }
+
+    static void forgetDisplayed(Context c) {
+        c.getSharedPreferences("watch_notifications", Context.MODE_PRIVATE).edit().clear().apply();
+    }
+}

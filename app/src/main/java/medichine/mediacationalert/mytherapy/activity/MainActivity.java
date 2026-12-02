@@ -94,6 +94,7 @@ import medichine.mediacationalert.mytherapy.BuildConfig;
 import medichine.mediacationalert.mytherapy.R;
 import medichine.mediacationalert.mytherapy.adapter.MedListAdapter;
 import medichine.mediacationalert.mytherapy.adapter.SummaryListAdapter;
+import medichine.mediacationalert.mytherapy.companion.CompanionLink;
 import medichine.mediacationalert.mytherapy.model.Account;
 import medichine.mediacationalert.mytherapy.model.HealthEntry;
 import medichine.mediacationalert.mytherapy.model.LabResult;
@@ -711,6 +712,10 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         View systemSettings = systemSettingsRow();
         content.addView(systemSettings);
 
+        TextView watch = settingsRow(R.drawable.outline_watch_24, getString(R.string.watch_pairing),
+                getString(R.string.watch_settings_summary), true);
+        content.addView(watch);
+
         TextView ringtone = settingsRow(
                 R.drawable.baseline_access_alarm_24,
                 getString(R.string.reminder_ringtone),
@@ -741,6 +746,10 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         systemSettings.setOnClickListener(v -> {
             dialog.dismiss();
             startReminderSystemSettingsGuide();
+        });
+        watch.setOnClickListener(v -> {
+            dialog.dismiss();
+            startActivity(new Intent(this, WatchPairingActivity.class));
         });
         ringtone.setOnClickListener(v -> {
             dialog.dismiss();
@@ -1277,6 +1286,7 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
                     return;
                 }
                 BufferedInputStream inputStream = new BufferedInputStream(rawInputStream);
+                boolean hadWatch = !CompanionLink.pairId(this).isEmpty();
                 if (isZipFile(inputStream)) {
                     if (rb != null) {
                         rb.close();
@@ -1286,8 +1296,8 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
                     rb = new ReminderDatabase(getApplicationContext());
                     prefs = new Prefs(this);
                     rescheduleCurrentAccountReminders();
-                    runOnUiThread(() -> finishSimpleImport(progressDialog,
-                            getString(R.string.import_backup_success, files)));
+                    String message = restoredMessage(R.string.import_backup_success, files, hadWatch);
+                    runOnUiThread(() -> finishSimpleImport(progressDialog, message));
                     return;
                 }
                 if (isCompleteCsv(inputStream)) {
@@ -1295,8 +1305,8 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
                     rb.close();
                     rb = new ReminderDatabase(getApplicationContext());
                     rescheduleCurrentAccountReminders();
-                    runOnUiThread(() -> finishSimpleImport(progressDialog,
-                            getString(R.string.import_complete_csv_success, rows)));
+                    String message = restoredMessage(R.string.import_complete_csv_success, rows, hadWatch);
+                    runOnUiThread(() -> finishSimpleImport(progressDialog, message));
                     return;
                 }
                 MyTherapyArchiveImporter.Result result = new MyTherapyArchiveImporter().importArchive(this, inputStream);
@@ -1308,6 +1318,14 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
                 runOnUiThread(() -> finishArchiveImport(progressDialog, null));
             }
         }).start();
+    }
+
+    private String restoredMessage(int resId, int count, boolean hadWatch) {
+        String message = getString(resId, count);
+        if (hadWatch && CompanionLink.pairId(this).isEmpty()) {
+            message += "\n" + getString(R.string.watch_repair_after_restore);
+        }
+        return message;
     }
 
     private boolean isZipFile(BufferedInputStream inputStream) throws IOException {

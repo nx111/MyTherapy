@@ -146,6 +146,8 @@ public class MyTherapyArchiveImporter {
                 alarmReceiver.scheduleReminder(context, reminder);
             }
         }
+        PhoneCompanionData.changed(context, database.getCurrentAccountId());
+        database.close();
         return result;
     }
 

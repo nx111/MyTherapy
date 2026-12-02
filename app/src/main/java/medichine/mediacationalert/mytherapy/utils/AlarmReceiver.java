@@ -57,7 +57,6 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
     public static final String EXTRA_SCHEDULED_AT = "scheduled_at";
     static final String EXTRA_DELAY_MINUTES = "delay_minutes";
     private static final long REMINDER_RETRY_MILLIS = 5L * 60000L;
-    private static final long CONFIRM_FOLLOW_UP_MILLIS = 20L * 60000L;
     private static final String CONFIRMATION_KEY_PREFIX = "confirm:";
     private static final int[] DELAY_MINUTES = new int[]{10, 20, 30, 60};
     private static volatile boolean sAppReminderUiActive;
@@ -117,7 +116,7 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
 
         String scheduledAt = intent.getStringExtra(EXTRA_SCHEDULED_AT);
         if (scheduledAt == null || scheduledAt.length() == 0) {
-            scheduledAt = ReminderSchedule.format(ReminderSchedule.currentOccurrence(reminder, rb));
+            scheduledAt = ReminderSchedule.format(ReminderSchedule.currentOccurrence(reminder));
         }
         if (!isScheduledToday(scheduledAt)) {
             cancelNotification(context, scheduledAt);
@@ -164,9 +163,6 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
         NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         int notificationId = notificationIdFor(scheduledAt);
         if (result.success) {
-            for (Reminder reminder : group) {
-                ReminderOccurrenceState.clear(context, reminder.getID(), scheduledAt);
-            }
             scheduleGroupNextAfter(context, group, nextSearchAfter(scheduledAt));
             if (result.confirmedCount > 0) {
                 scheduleFollowUpConfirmation(context, reminderIds, scheduledAt);
@@ -195,11 +191,11 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
             return;
         }
         ReminderDatabase rb = new ReminderDatabase(context);
+        List<Integer> ids = new ArrayList<>();
         for (Reminder reminder : rb.getActiveRemindersAt(scheduledAt)) {
-            if (rb.isReminderTaken(reminder.getID(), scheduledAt)) {
-                ReminderOccurrenceState.markConfirmationAcknowledged(context, reminder.getID(), scheduledAt);
-            }
+            if (rb.isReminderTaken(reminder.getID(), scheduledAt)) ids.add(reminder.getID());
         }
+        rb.applyOccurrenceAction(ids, scheduledAt, "review", System.currentTimeMillis(), 0L, Collections.emptyMap());
         cancelConfirmationNotification(context, scheduledAt);
         sendInAppConfirmationResolved(context, scheduledAt);
     }
@@ -210,33 +206,33 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
             return;
         }
         int reminderId = intent.getIntExtra(ReminderEditActivity.EXTRA_REMINDER_ID, -1);
+        ReminderDatabase rb = new ReminderDatabase(context);
         if (!isScheduledToday(scheduledAt)) {
             if (reminderId > 0) {
-                ReminderOccurrenceState.clearConfirmationPending(context, reminderId, scheduledAt);
+                ReminderOccurrenceState.clearConfirmationPending(rb, reminderId, scheduledAt);
             }
             cancelConfirmationNotification(context, scheduledAt);
             return;
         }
 
-        ReminderDatabase rb = new ReminderDatabase(context);
         if (reminderId <= 0) {
             cancelConfirmationNotification(context, scheduledAt);
             return;
         }
         long dueAtMillis = confirmationDueAtMillis(rb, reminderId, scheduledAt);
-        long pendingDueAtMillis = ReminderOccurrenceState.getConfirmationDueAt(context, reminderId, scheduledAt);
-        if (ReminderOccurrenceState.isConfirmationAcknowledged(context, reminderId, scheduledAt)
+        long pendingDueAtMillis = ReminderOccurrenceState.getConfirmationDueAt(rb, reminderId, scheduledAt);
+        if (ReminderOccurrenceState.isConfirmationAcknowledged(rb, reminderId, scheduledAt)
                 || pendingDueAtMillis <= 0L) {
             cancelConfirmationNotification(context, scheduledAt);
             return;
         }
         if (dueAtMillis <= 0L) {
-            ReminderOccurrenceState.clearConfirmationPending(context, reminderId, scheduledAt);
+            ReminderOccurrenceState.clearConfirmationPending(rb, reminderId, scheduledAt);
             cancelConfirmationNotification(context, scheduledAt);
             return;
         }
         if (dueAtMillis > System.currentTimeMillis()) {
-            ReminderOccurrenceState.markConfirmationPending(context, reminderId, scheduledAt, dueAtMillis);
+            ReminderOccurrenceState.markConfirmationPending(rb, reminderId, scheduledAt, dueAtMillis);
             setConfirmationAlarm(context, reminderId, scheduledAt, dueAtMillis);
             cancelConfirmationNotification(context, scheduledAt);
             return;
@@ -259,9 +255,9 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
         ReminderDatabase rb = new ReminderDatabase(context);
         List<Reminder> group = rb.getActiveRemindersAt(scheduledAt);
         List<Reminder> pending = pendingReminders(context, rb, group, scheduledAt);
-        for (Reminder reminder : pending) {
-            ReminderOccurrenceState.markIgnored(context, reminder.getID(), scheduledAt);
-        }
+        List<Integer> ids = new ArrayList<>();
+        for (Reminder reminder : pending) ids.add(reminder.getID());
+        rb.applyOccurrenceAction(ids, scheduledAt, "skip", System.currentTimeMillis(), 0L, Collections.emptyMap());
         cancelNotification(context, scheduledAt);
         scheduleGroupNextAfter(context, group, nextSearchAfter(scheduledAt));
         sendInAppMedicationReminderResolved(context, scheduledAt);
@@ -293,10 +289,13 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
         ReminderDatabase rb = new ReminderDatabase(context);
         List<Reminder> group = pendingReminders(context, rb, rb.getActiveRemindersAt(scheduledAt), scheduledAt);
         cancelNotification(context, scheduledAt);
-        long snoozedUntil = System.currentTimeMillis() + minutes * 60000L;
-        for (Reminder reminder : group) {
-            cancelAlarm(context, reminder.getID());
-            setSnoozeAlarm(context, reminder, scheduledAt, snoozedUntil);
+        long at = System.currentTimeMillis();
+        long until = at + minutes * 60000L;
+        List<Integer> ids = new ArrayList<>();
+        for (Reminder reminder : group) ids.add(reminder.getID());
+        for (int id : rb.applyOccurrenceAction(ids, scheduledAt, "snooze", at, until, Collections.emptyMap())) {
+            Reminder plan = rb.getReminder(id);
+            if (plan != null) scheduleReminderAt(context, plan, scheduledAt, until);
         }
         sendInAppMedicationReminderResolved(context, scheduledAt);
     }
@@ -623,10 +622,10 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
             if (dueAtMillis > 0L
                     && dueAtMillis <= now
                     && rb.isReminderTaken(reminder.getID(), scheduledAt)
-                    && !ReminderOccurrenceState.isConfirmationAcknowledged(context, reminder.getID(), scheduledAt)) {
-                long storedDueAt = ReminderOccurrenceState.getConfirmationDueAt(context, reminder.getID(), scheduledAt);
+                    && !ReminderOccurrenceState.isConfirmationAcknowledged(rb, reminder.getID(), scheduledAt)) {
+                long storedDueAt = ReminderOccurrenceState.getConfirmationDueAt(rb, reminder.getID(), scheduledAt);
                 if (storedDueAt != dueAtMillis) {
-                    ReminderOccurrenceState.markConfirmationPending(context, reminder.getID(), scheduledAt, dueAtMillis);
+                    ReminderOccurrenceState.markConfirmationPending(rb, reminder.getID(), scheduledAt, dueAtMillis);
                 }
                 pending.add(reminder);
             }
@@ -660,14 +659,14 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
             if (reminder == null || !"true".equals(reminder.getActive())) {
                 continue;
             }
-            if (ReminderOccurrenceState.isConfirmationAcknowledged(context, reminderId, scheduledAt)) {
+            if (ReminderOccurrenceState.isConfirmationAcknowledged(rb, reminderId, scheduledAt)) {
                 continue;
             }
             long dueAtMillis = confirmationDueAtMillis(rb, reminderId, scheduledAt);
             if (dueAtMillis <= 0L) {
                 continue;
             }
-            ReminderOccurrenceState.markConfirmationPending(context, reminderId, scheduledAt, dueAtMillis);
+            ReminderOccurrenceState.markConfirmationPending(rb, reminderId, scheduledAt, dueAtMillis);
             receiver.setConfirmationAlarm(context, reminderId, scheduledAt, dueAtMillis);
         }
     }
@@ -685,7 +684,7 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
         }
 
         List<ReminderOccurrenceState.ConfirmationState> states =
-                ReminderOccurrenceState.getPendingConfirmations(context);
+                ReminderOccurrenceState.getPendingConfirmations(rb);
         Collections.sort(states, new Comparator<ReminderOccurrenceState.ConfirmationState>() {
             @Override
             public int compare(ReminderOccurrenceState.ConfirmationState left,
@@ -697,24 +696,24 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
         long now = System.currentTimeMillis();
         for (ReminderOccurrenceState.ConfirmationState state : states) {
             if (!isScheduledToday(state.scheduledAt)) {
-                ReminderOccurrenceState.clearConfirmationPending(context, state.reminderId, state.scheduledAt);
+                ReminderOccurrenceState.clearConfirmationPending(rb, state.reminderId, state.scheduledAt);
                 continue;
             }
             Reminder reminder = rb.getReminder(state.reminderId);
             if (reminder == null
                     || !"true".equals(reminder.getActive())
                     || !rb.isReminderTaken(state.reminderId, state.scheduledAt)
-                    || ReminderOccurrenceState.isConfirmationAcknowledged(context, state.reminderId, state.scheduledAt)) {
-                ReminderOccurrenceState.clearConfirmationPending(context, state.reminderId, state.scheduledAt);
+                    || ReminderOccurrenceState.isConfirmationAcknowledged(rb, state.reminderId, state.scheduledAt)) {
+                ReminderOccurrenceState.clearConfirmationPending(rb, state.reminderId, state.scheduledAt);
                 continue;
             }
             long dueAtMillis = confirmationDueAtMillis(rb, state.reminderId, state.scheduledAt);
             if (dueAtMillis <= 0L) {
-                ReminderOccurrenceState.clearConfirmationPending(context, state.reminderId, state.scheduledAt);
+                ReminderOccurrenceState.clearConfirmationPending(rb, state.reminderId, state.scheduledAt);
                 continue;
             }
             if (dueAtMillis != state.dueAt) {
-                ReminderOccurrenceState.markConfirmationPending(context, state.reminderId, state.scheduledAt, dueAtMillis);
+                ReminderOccurrenceState.markConfirmationPending(rb, state.reminderId, state.scheduledAt, dueAtMillis);
             }
             if (dueAtMillis <= now && !scheduledAts.contains(state.scheduledAt)) {
                 scheduledAts.add(state.scheduledAt);
@@ -764,6 +763,46 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
         notificationManager.notify(notificationId, notification);
     }
 
+    static void reconcileWatchAction(Context context, ReminderDatabase rb, List<Integer> ids, String scheduledAt,
+                                     String action) {
+        // Alarms, notifications and dialogs are displayed for the active UI account only.
+        if (ids.isEmpty() || new Prefs(context).getInt("active_account_id", 1) != rb.getCurrentAccountId()) return;
+        AlarmReceiver receiver = new AlarmReceiver();
+        boolean review = "review".equals(action);
+        if (isScheduledToday(scheduledAt)) {
+            if (!review) {
+                for (int id : ids) {
+                    Reminder plan = rb.getReminder(id);
+                    if (plan == null || !"true".equals(plan.getActive())) continue;
+                    receiver.cancelAlarm(context, id);
+                    // Re-evaluate the entire day: an early take must preserve earlier outstanding doses.
+                    PendingOccurrence next = receiver.nextPendingOccurrence(context, plan, System.currentTimeMillis(), true);
+                    if (next != null) receiver.scheduleReminderAt(context, plan, next.scheduledAt, next.triggerAtMillis);
+                }
+                if ("take".equals(action)) scheduleFollowUpConfirmation(context, ids, scheduledAt);
+            }
+            List<Reminder> pending = review ? getDueConfirmationReminders(context, rb, scheduledAt)
+                    : getDueMedicationReminders(context, rb, scheduledAt);
+            if (pending.isEmpty()) {
+                String key = review ? confirmationKeyFor(scheduledAt) : scheduledAt;
+                ReminderRingService.stopIfRinging(context, key);
+                NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (manager != null) manager.cancel(review ? confirmationNotificationIdFor(scheduledAt)
+                        : notificationIdFor(scheduledAt));
+            } else if (review) {
+                sendInAppConfirmationResolved(context, scheduledAt);
+                receiver.showConfirmationNotification(context, pending, scheduledAt);
+                return;
+            } else {
+                sendInAppMedicationReminderResolved(context, scheduledAt);
+                receiver.showReminderNotification(context, pending.get(0), pending, scheduledAt);
+                return;
+            }
+        }
+        if (review) sendInAppConfirmationResolved(context, scheduledAt);
+        else sendInAppMedicationReminderResolved(context, scheduledAt);
+    }
+
     public static void completeConfirmedOccurrence(Context context, List<Integer> reminderIds, String scheduledAt) {
         if (reminderIds == null || reminderIds.isEmpty() || scheduledAt == null || scheduledAt.length() == 0) {
             return;
@@ -776,7 +815,6 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
             if (reminderId == null) {
                 continue;
             }
-            ReminderOccurrenceState.clear(context, reminderId, scheduledAt);
             receiver.cancelAlarm(context, reminderId);
             Reminder reminder = rb.getReminder(reminderId);
             if (reminder != null && "true".equals(reminder.getActive())) {
@@ -859,27 +897,7 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
     private static long confirmationDueAtMillis(ReminderDatabase rb, int reminderId, String scheduledAt) {
         long scheduledMillis = ReminderSchedule.parseScheduledAt(scheduledAt).getTimeInMillis();
         long takenAtMillis = rb.getReminderTakenAtMillis(reminderId, scheduledAt);
-        if (takenAtMillis <= 0L) {
-            return 0L;
-        }
-        return takenAtMillis < scheduledMillis ? scheduledMillis : takenAtMillis + CONFIRM_FOLLOW_UP_MILLIS;
-    }
-
-    private void setSnoozeAlarm(Context context, Reminder reminder, String scheduledAt, long snoozedUntil) {
-        mAlarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
-        ReminderOccurrenceState.setSnoozedUntil(context, reminder.getID(), scheduledAt, snoozedUntil);
-
-        Intent intent = new Intent(context, AlarmReceiver.class);
-        intent.putExtra(ReminderEditActivity.EXTRA_REMINDER_ID, Integer.toString(reminder.getID()));
-        intent.putExtra(EXTRA_SCHEDULED_AT, scheduledAt);
-        PendingIntent pendingIntent = PendingIntent.getBroadcast(
-                context,
-                reminder.getID(),
-                intent,
-                AppUtils.Companion.getFlag());
-
-        scheduleWakeup(context, snoozedUntil, pendingIntent);
-        setBootReceiverEnabled(context, true);
+        return ReminderSchedule.reviewDueAtMillis(scheduledMillis, takenAtMillis);
     }
 
     private List<Reminder> remindersForIds(ReminderDatabase rb, int[] ids) {
@@ -971,26 +989,26 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
     public void reschedulePendingConfirmations(Context context) {
         ReminderDatabase rb = new ReminderDatabase(context);
         long now = System.currentTimeMillis();
-        for (ReminderOccurrenceState.ConfirmationState state : ReminderOccurrenceState.getPendingConfirmations(context)) {
+        for (ReminderOccurrenceState.ConfirmationState state : ReminderOccurrenceState.getPendingConfirmations(rb)) {
             if (!isScheduledToday(state.scheduledAt)) {
-                ReminderOccurrenceState.clearConfirmationPending(context, state.reminderId, state.scheduledAt);
+                ReminderOccurrenceState.clearConfirmationPending(rb, state.reminderId, state.scheduledAt);
                 continue;
             }
             Reminder reminder = rb.getReminder(state.reminderId);
             if (reminder == null
                     || !"true".equals(reminder.getActive())
                     || !rb.isReminderTaken(state.reminderId, state.scheduledAt)
-                    || ReminderOccurrenceState.isConfirmationAcknowledged(context, state.reminderId, state.scheduledAt)) {
-                ReminderOccurrenceState.clearConfirmationPending(context, state.reminderId, state.scheduledAt);
+                    || ReminderOccurrenceState.isConfirmationAcknowledged(rb, state.reminderId, state.scheduledAt)) {
+                ReminderOccurrenceState.clearConfirmationPending(rb, state.reminderId, state.scheduledAt);
                 continue;
             }
             long dueAtMillis = confirmationDueAtMillis(rb, state.reminderId, state.scheduledAt);
             if (dueAtMillis <= 0L) {
-                ReminderOccurrenceState.clearConfirmationPending(context, state.reminderId, state.scheduledAt);
+                ReminderOccurrenceState.clearConfirmationPending(rb, state.reminderId, state.scheduledAt);
                 continue;
             }
             if (dueAtMillis != state.dueAt) {
-                ReminderOccurrenceState.markConfirmationPending(context, state.reminderId, state.scheduledAt, dueAtMillis);
+                ReminderOccurrenceState.markConfirmationPending(rb, state.reminderId, state.scheduledAt, dueAtMillis);
             }
             setConfirmationAlarm(context, state.reminderId, state.scheduledAt, Math.max(dueAtMillis, now + 1000L));
         }
@@ -1048,10 +1066,10 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
         for (Calendar occurrence : ReminderSchedule.occurrencesBetween(reminder, startMillis, endMillis)) {
             String scheduledAt = ReminderSchedule.format(occurrence);
             if (rb.isReminderTaken(reminder.getID(), scheduledAt)
-                    || ReminderOccurrenceState.isIgnored(context, reminder.getID(), scheduledAt)) {
+                    || ReminderOccurrenceState.isIgnored(rb, reminder.getID(), scheduledAt)) {
                 continue;
             }
-            long snoozedUntil = ReminderOccurrenceState.getSnoozedUntil(context, reminder.getID(), scheduledAt);
+            long snoozedUntil = ReminderOccurrenceState.getSnoozedUntil(rb, reminder.getID(), scheduledAt);
             long triggerAtMillis = snoozedUntil > now ? snoozedUntil : occurrence.getTimeInMillis();
             if (next == null || triggerAtMillis < next.triggerAtMillis) {
                 next = new PendingOccurrence(scheduledAt, triggerAtMillis);
