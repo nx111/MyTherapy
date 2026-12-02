@@ -55,8 +55,7 @@ final class LinkRuntime {
         protocol = new LinkProtocol(new LinkStore(app, "companion-v1.db"),
                 app.getPackageManager().hasSystemFeature(PackageManager.FEATURE_WATCH), Build.MODEL);
         worker.setRemoveOnCancelPolicy(true);
-        schedule(0);
-        worker.execute(this::checkInitialReachability);
+        worker.execute(this::restore);
     }
 
     synchronized JSONObject identity(boolean pending) {
@@ -72,7 +71,9 @@ final class LinkRuntime {
     synchronized boolean draining() { return protocol.db.number("drain") != 0; }
     synchronized int queued() { return protocol.db.queued(); }
 
-    private synchronized void checkInitialReachability() {
+    private synchronized void restore() {
+        if (protocol.hasWork()) schedule(0);
+        else updateJob(false);
         String id = protocol.record("active").optString("id");
         if (id.isEmpty()) return;
         long version = capabilityVersion;
@@ -192,7 +193,7 @@ final class LinkRuntime {
                         || protocol.needsPreparation()) bindCallbacks();
                 boolean pending = protocol.hasWork();
                 updateJob(pending);
-                if (pending) {
+                if (pending && !protocol.deferInProcessRetryWhenOffline()) {
                     schedule(backoff);
                     backoff = Math.min(120_000, backoff * 2);
                 }

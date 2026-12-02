@@ -281,11 +281,13 @@ public class LinkProtocolTest {
         // Offline with the first send lost, then process death on both ends.
         watch.link.reachability(false);
         watch.link.enqueue("action", LinkProtocol.object("at", 10));
+        assertTrue(watch.link.deferInProcessRetryWhenOffline());
         watch.tick();
-        watch.packet("data");
+        watch.packet("data"); // A direct tick, including the JobService tick, still retries.
         watch.restart();
         phone.restart();
         watch.link.reachability(true);
+        assertFalse(watch.link.deferInProcessRetryWhenOffline());
         watch.ready();
         watch.link.reachability(true);
         watch.ready();
@@ -495,5 +497,29 @@ public class LinkProtocolTest {
         assertThrows(IllegalArgumentException.class, () -> watch.link.enqueue("pull", LinkProtocol.object("a",1)));
         assertEquals(0, phone.link.db.queued());
         assertEquals(0, watch.link.db.queued());
+    }
+
+    @Test public void idleLinkHasNoRetryWork() {
+        assertFalse(phone.link.hasWork());
+        assertFalse(watch.link.hasWork());
+    }
+
+    @Test public void offlineInProcessDeferralOnlyCoversWatchSyncQueue() throws Exception {
+        pair();
+        phone.ready();
+        watch.ready();
+        watch.link.reachability(false);
+        watch.link.enqueue("action", EMPTY);
+        assertTrue(watch.link.deferInProcessRetryWhenOffline());
+
+        watch.link.db.set("ready", 1);
+        assertFalse(watch.link.deferInProcessRetryWhenOffline());
+        watch.link.db.set("ready", null);
+        watch.link.db.set("drain", 1);
+        assertFalse(watch.link.deferInProcessRetryWhenOffline());
+
+        phone.link.reachability(false);
+        phone.link.enqueue("snapshot", LinkProtocol.object("version", 1));
+        assertFalse(phone.link.deferInProcessRetryWhenOffline());
     }
 }

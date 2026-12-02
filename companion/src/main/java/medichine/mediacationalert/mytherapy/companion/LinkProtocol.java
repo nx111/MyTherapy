@@ -29,6 +29,7 @@ final class LinkProtocol {
     boolean changed;
     boolean advance;
     private String reachablePair = "";
+    private boolean peerKnownOffline;
 
     LinkProtocol(LinkStore db, boolean watch, String deviceName) {
         this.db = db;
@@ -134,6 +135,8 @@ final class LinkProtocol {
 
     private void activate(JSONObject pending) {
         db.resetStream();
+        reachablePair = "";
+        peerKnownOffline = false;
         pending.remove("replaces");
         db.set("active", pending);
         db.set("pending", null);
@@ -144,6 +147,7 @@ final class LinkProtocol {
     private void confirm() {
         if (db.number("confirmed") != 0) return;
         reachablePair = record("active").optString("id");
+        peerKnownOffline = false;
         db.set("confirmed", 1);
         db.set("ready", 1);
         mark();
@@ -158,6 +162,7 @@ final class LinkProtocol {
         String id = reachable ? record("active").optString("id") : "";
         if (!id.isEmpty() && !id.equals(reachablePair)) refresh();
         reachablePair = id;
+        peerKnownOffline = !reachable;
         advance = true;
     }
 
@@ -207,10 +212,19 @@ final class LinkProtocol {
     }
 
     boolean hasWork() {
+        return db.queued() != 0 || hasControlWork();
+    }
+
+    private boolean hasControlWork() {
         return !db.get("pending").isEmpty() || db.number("cleanup") != 0 || db.number("ready") != 0
-                || db.number("drain") != 0 || db.queued() != 0
+                || db.number("drain") != 0
                 || (!db.get("active").isEmpty() && db.number("confirmed") == 0)
                 || !db.first("SELECT id FROM retired WHERE notify=1 LIMIT 1").isEmpty();
+    }
+
+    boolean deferInProcessRetryWhenOffline() {
+        // A watch outbox contains only actions and pulls. Reconnect and the persisted job both retry it.
+        return watch && peerKnownOffline && db.queued() != 0 && !hasControlWork();
     }
 
     void tick(Wire wire, long now) {
