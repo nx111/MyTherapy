@@ -21,6 +21,7 @@ import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.net.Uri;
@@ -78,7 +79,6 @@ import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
-import java.text.NumberFormat;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -138,7 +138,6 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
     private static final int REQUEST_PICK_COURSE_ICON_IMAGE = 3003;
     private static final int REQUEST_CAPTURE_COURSE_ICON_IMAGE = 3004;
     private static final int REQUEST_PICK_RINGTONE = 3005;
-    private static final int ALARM_VOLUME_THRESHOLD_STEP = 10;
     private static final String COURSE_PLAN_SEPARATOR = "    ";
     private static final String STATE_CURRENT_PAGE = "current_page";
     private static final String STATE_SELECTED_DATE = "selected_date";
@@ -723,20 +722,6 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         ringtoneParams.topMargin = dp(8);
         content.addView(ringtone, ringtoneParams);
 
-        int vibrationThreshold = prefs.getInt(ReminderRingService.PREF_LOW_VOLUME_VIBRATION_THRESHOLD, 0);
-        String vibrationTitle = getString(R.string.low_alarm_volume_vibration);
-        TextView vibration = settingsRow(
-                R.drawable.baseline_access_alarm_24,
-                vibrationTitle,
-                alarmVolumeThresholdLabel(vibrationThreshold),
-                true);
-        LinearLayout.LayoutParams vibrationParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        vibrationParams.topMargin = dp(8);
-        content.addView(vibration, vibrationParams);
-        vibration.setOnClickListener(v -> showLowAlarmVolumeVibrationDialog(vibration, vibrationTitle));
-
         TextView version = settingsRow(
                 R.drawable.baseline_info_24,
                 getString(R.string.app_version),
@@ -748,11 +733,9 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         versionParams.topMargin = dp(8);
         content.addView(version, versionParams);
 
-        ScrollView settingsScroll = new ScrollView(this);
-        settingsScroll.addView(content);
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setCustomTitle(settingsTitleView())
-                .setView(settingsScroll)
+                .setView(content)
                 .setNegativeButton(R.string.cancel, null)
                 .create();
         systemSettings.setOnClickListener(v -> {
@@ -853,7 +836,7 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
     }
 
     private String currentReminderRingtoneTitle() {
-        String saved = prefs.getString(AlarmReceiver.PREF_REMINDER_RINGTONE_URI, null);
+        String saved = prefs.getString(Prefs.PREF_REMINDER_RINGTONE_URI, null);
         if (saved != null && saved.length() == 0) {
             return getString(R.string.silent);
         }
@@ -867,30 +850,6 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
             title = getString(R.string.default_ringtone);
         }
         return saved == null ? getString(R.string.default_ringtone_format, title) : title;
-    }
-
-    private void showLowAlarmVolumeVibrationDialog(TextView row, String title) {
-        String[] options = new String[100 / ALARM_VOLUME_THRESHOLD_STEP + 1];
-        for (int i = 0; i < options.length; i++) {
-            options[i] = alarmVolumeThresholdLabel(i * ALARM_VOLUME_THRESHOLD_STEP);
-        }
-        int threshold = prefs.getInt(ReminderRingService.PREF_LOW_VOLUME_VIBRATION_THRESHOLD, 0);
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.low_alarm_volume_vibration_threshold)
-                .setSingleChoiceItems(options, threshold / ALARM_VOLUME_THRESHOLD_STEP, (dialog, which) -> {
-                    prefs.setInt(ReminderRingService.PREF_LOW_VOLUME_VIBRATION_THRESHOLD,
-                            which * ALARM_VOLUME_THRESHOLD_STEP);
-                    row.setText(title + "\n" + options[which]);
-                    dialog.dismiss();
-                })
-                .setNegativeButton(R.string.cancel, null)
-                .show();
-    }
-
-    private String alarmVolumeThresholdLabel(int threshold) {
-        return threshold == 0
-                ? getString(R.string.low_alarm_volume_vibration_off)
-                : NumberFormat.getPercentInstance().format(threshold / 100.0);
     }
 
     private void openRingtonePicker() {
@@ -907,8 +866,13 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
     private void saveReminderRingtone(Intent data) {
         String oldChannelId = AlarmReceiver.getReminderChannelId(this);
         Uri pickedUri = data.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI);
-        prefs.setString(AlarmReceiver.PREF_REMINDER_RINGTONE_URI,
-                pickedUri == null ? "" : pickedUri.toString());
+        int alarmVolume = 0;
+        if (pickedUri != null) {
+            AudioManager audioManager = getSystemService(AudioManager.class);
+            alarmVolume = audioManager == null ? prefs.getReminderAlarmVolume()
+                    : audioManager.getStreamVolume(AudioManager.STREAM_ALARM);
+        }
+        prefs.saveReminderRingtone(pickedUri == null ? "" : pickedUri.toString(), alarmVolume);
         AlarmReceiver.recreateNotificationChannel(this, oldChannelId);
         Toast.makeText(this, R.string.ringtone_saved, Toast.LENGTH_SHORT).show();
     }

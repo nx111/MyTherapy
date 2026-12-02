@@ -1,13 +1,17 @@
 package medichine.mediacationalert.mytherapy.utils;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
+import android.app.Activity;
 import android.app.Application;
 import android.content.Intent;
 import android.media.AudioManager;
+import android.media.RingtoneManager;
+import android.net.Uri;
 import android.os.Looper;
 import android.os.Vibrator;
 
@@ -18,12 +22,16 @@ import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.android.controller.ServiceController;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowVibrator;
+import org.robolectric.util.ReflectionHelpers;
 
 import java.util.Calendar;
 import java.util.concurrent.TimeUnit;
+
+import medichine.mediacationalert.mytherapy.activity.MainActivity;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = {31, 35})
@@ -38,7 +46,6 @@ public class ReminderRingServiceTest {
         app = RuntimeEnvironment.getApplication();
         vibrator = shadowOf(app.getSystemService(Vibrator.class));
         vibrator.setHasVibrator(true);
-        new Prefs(app).setString(AlarmReceiver.PREF_REMINDER_RINGTONE_URI, "");
     }
 
     @After
@@ -50,21 +57,26 @@ public class ReminderRingServiceTest {
 
     @Test
     public void vibratesOnlyWhileAlarmVolumeIsBelowThreshold() {
-        startReminder(50, 5);
+        Prefs prefs = new Prefs(app);
+        prefs.setInt(ReminderRingService.PREF_LOW_VOLUME_VIBRATION_THRESHOLD, 100);
+        prefs.saveReminderRingtone(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM).toString(), 10);
+        startReminder(8);
         assertFalse(vibrator.isVibrating());
 
-        setAlarmVolume(4);
+        setAlarmVolume(7);
         shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS);
         assertTrue(vibrator.isVibrating());
 
-        setAlarmVolume(5);
+        setAlarmVolume(8);
         shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS);
         assertFalse(vibrator.isVibrating());
     }
 
     @Test
     public void lowVolumeVibrationStartsWithReminderAndStopsOnDestroy() {
-        startReminder(50, 4);
+        new Prefs(app).saveReminderRingtone(
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM).toString(), 7);
+        startReminder(5);
         assertTrue(vibrator.isVibrating());
 
         service.destroy();
@@ -74,13 +86,38 @@ public class ReminderRingServiceTest {
     }
 
     @Test
-    public void disabledThresholdDoesNotVibrate() {
-        startReminder(0, 1);
+    public void missingReferenceAndPreviousThresholdDoNotEnableVibration() {
+        startReminder(1);
         assertFalse(vibrator.isVibrating());
     }
 
-    private void startReminder(int threshold, int volume) {
-        new Prefs(app).setInt(ReminderRingService.PREF_LOW_VOLUME_VIBRATION_THRESHOLD, threshold);
+    @Test
+    public void previousThresholdStillAppliesUntilRingtoneIsSaved() {
+        new Prefs(app).setInt(ReminderRingService.PREF_LOW_VOLUME_VIBRATION_THRESHOLD, 50);
+        startReminder(4);
+        assertTrue(vibrator.isVibrating());
+    }
+
+    @Test
+    public void savingRingtoneRecordsAlarmVolumeAtPickerConfirmation() {
+        try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).create()) {
+            MainActivity activity = controller.get();
+            AudioManager audio = activity.getSystemService(AudioManager.class);
+            ReflectionHelpers.callInstanceMethod(activity, "openRingtonePicker");
+            Intent picker = shadowOf(activity).getNextStartedActivityForResult().intent;
+            assertEquals(RingtoneManager.TYPE_ALARM, picker.getIntExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, 0));
+            audio.setStreamVolume(AudioManager.STREAM_ALARM, 7, 0);
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, 3, 0);
+            Uri sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+            shadowOf(activity).receiveResult(picker, Activity.RESULT_OK,
+                    new Intent().putExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI, sound));
+
+            assertEquals(7, new Prefs(app).getReminderAlarmVolume());
+            assertEquals(sound, AlarmReceiver.getReminderSoundUri(app));
+        }
+    }
+
+    private void startReminder(int volume) {
         Calendar now = Calendar.getInstance();
         String time = now.get(Calendar.HOUR_OF_DAY) + ":" + now.get(Calendar.MINUTE);
         Reminder reminder = new Reminder("Medication", ReminderSchedule.formatDate(now),
@@ -93,6 +130,7 @@ public class ReminderRingServiceTest {
         assertNotNull(intent);
         service = Robolectric.buildService(ReminderRingService.class, intent).create();
         audioManager = service.get().getSystemService(AudioManager.class);
+        audioManager.setRingerMode(AudioManager.RINGER_MODE_VIBRATE);
         shadowOf(audioManager).setStreamMaxVolume(10);
         setAlarmVolume(volume);
         service.startCommand(0, 1);

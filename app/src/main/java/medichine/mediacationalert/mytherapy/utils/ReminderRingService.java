@@ -23,7 +23,7 @@ import android.os.Vibrator;
 import java.util.List;
 
 public class ReminderRingService extends Service {
-    public static final String PREF_LOW_VOLUME_VIBRATION_THRESHOLD = "low_volume_vibration_threshold";
+    static final String PREF_LOW_VOLUME_VIBRATION_THRESHOLD = "low_volume_vibration_threshold";
 
     private static final String ACTION_START = "medichine.mediacationalert.mytherapy.ACTION_START_RING";
     private static final String ACTION_STOP = "medichine.mediacationalert.mytherapy.ACTION_STOP_RING";
@@ -36,6 +36,7 @@ public class ReminderRingService extends Service {
     private static final long MAX_RING_MILLIS = 30000L;
     private static final long DUPLICATE_START_WINDOW_MILLIS = 45000L;
     private static final long VOLUME_CHECK_INTERVAL_MILLIS = 500L;
+    private static final int VIBRATION_THRESHOLD_PERCENT = 80;
     private static final long[] VIBRATION_PATTERN = {0, 500, 1000};
     private static final AudioAttributes ALARM_AUDIO_ATTRIBUTES = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_ALARM)
@@ -220,8 +221,17 @@ public class ReminderRingService extends Service {
     }
 
     private void startLowVolumeVibration(AudioManager audioManager) {
-        int threshold = new Prefs(this).getInt(PREF_LOW_VOLUME_VIBRATION_THRESHOLD, 0);
-        if (threshold <= 0 || audioManager == null) {
+        if (audioManager == null) {
+            return;
+        }
+        Prefs preferences = new Prefs(this);
+        int savedVolume = preferences.getReminderAlarmVolume();
+        // Keep the previous setting until a ringtone is saved with its alarm volume.
+        int threshold = savedVolume >= 0
+                ? savedVolume * VIBRATION_THRESHOLD_PERCENT
+                : audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+                        * preferences.getInt(PREF_LOW_VOLUME_VIBRATION_THRESHOLD, 0);
+        if (threshold <= 0) {
             return;
         }
         Vibrator vibrator = getSystemService(Vibrator.class);
@@ -232,8 +242,7 @@ public class ReminderRingService extends Service {
 
     private void checkAlarmVolume(AudioManager audioManager, Vibrator vibrator, int threshold) {
         int volume = audioManager.getStreamVolume(AudioManager.STREAM_ALARM);
-        int maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM);
-        if (volume * 100 < maxVolume * threshold) {
+        if (volume * 100 < threshold) {
             if (activeVibrator == null) {
                 vibrateForAlarm(vibrator);
                 activeVibrator = vibrator;

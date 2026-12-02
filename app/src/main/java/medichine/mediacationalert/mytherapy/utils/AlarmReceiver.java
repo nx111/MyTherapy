@@ -41,7 +41,6 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
     NotificationManager manager;
     Notification myNotication2;
     public static final String CHANNEL_ID = "Channel_id";
-    public static final String PREF_REMINDER_RINGTONE_URI = "reminder_ringtone_uri";
     private static final String REMINDER_CHANNEL_ID = CHANNEL_ID + "_alarm_display";
     private static final String REMINDER_SILENT_CHANNEL_ID = CHANNEL_ID + "_alarm_silent";
     private static final String CHANNEL_NAME = "Notification";
@@ -508,7 +507,7 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
     }
 
     public static Uri getReminderSoundUri(Context context) {
-        String value = new Prefs(context).getString(PREF_REMINDER_RINGTONE_URI, null);
+        String value = new Prefs(context).getString(Prefs.PREF_REMINDER_RINGTONE_URI, null);
         if (value != null) {
             return value.length() == 0 ? null : Uri.parse(value);
         }
