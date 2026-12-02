@@ -27,6 +27,8 @@ import medichine.mediacationalert.mytherapy.companion.CompanionLink;
 import com.google.android.gms.wearable.CapabilityClient;
 import com.google.android.gms.wearable.Wearable;
 
+import org.json.JSONArray;
+
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -45,6 +47,8 @@ public final class WatchActivity extends Activity {
     private int limit = 8;
     private final Handler handler = new Handler(android.os.Looper.getMainLooper());
     private final Runnable tick = this::reload;
+    private boolean watchingPhone;
+    private final CapabilityClient.OnCapabilityChangedListener phoneChanges = info -> reload();
     private final BroadcastReceiver updates = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) { reload(); }
     };
@@ -109,6 +113,7 @@ public final class WatchActivity extends Activity {
     }
     @Override protected void onPause() {
         active = false;
+        watchPhone(false);
         handler.removeCallbacks(tick);
         unregisterReceiver(updates);
         super.onPause();
@@ -136,15 +141,19 @@ public final class WatchActivity extends Activity {
                     WatchStore store = new WatchStore(this);
                     s.draining |= store.closing(s.pair);
                     s.received = store.received(s.pair);
-                    s.pending += WatchRuntime.unsent(store.edits(s.pair));
-                    s.book = store.book(s.pair, System.currentTimeMillis());
+                    JSONArray edits = store.edits(s.pair);
+                    s.pending += WatchRuntime.unsent(edits);
+                    s.book = store.book(s.pair, edits, System.currentTimeMillis());
                 }
                 runOnUiThread(() -> {
                     loading = false;
                     if (!active) return;
                     render(s);
                     if (invalidated) { invalidated = false; reload(); }
-                    else handler.postDelayed(tick, 60_000 - System.currentTimeMillis() % 60_000);
+                    else if (!settings && !s.draining && s.code.isEmpty() && s.received != 0) {
+                        long next = s.book.nextWake == 0 ? s.book.nextDay : Math.min(s.book.nextWake, s.book.nextDay);
+                        handler.postDelayed(tick, Math.max(0, next - System.currentTimeMillis()));
+                    }
                 });
             } catch (Exception e) {
                 Log.e("WatchView", "Read failed", e);
@@ -167,6 +176,7 @@ public final class WatchActivity extends Activity {
             delay = confirmUnpair = false;
             selectedPair = s.pair;
         }
+        watchPhone(s.code.isEmpty() && !s.pair.isEmpty() && (settings || s.draining));
         if (!s.code.isEmpty()) {
             title("确认配对");
             label(s.pendingAccount, 16, Color.WHITE);
@@ -243,6 +253,14 @@ public final class WatchActivity extends Activity {
         scroll.post(() -> scroll.scrollTo(0, y));
     }
 
+    private void watchPhone(boolean enable) {
+        if (watchingPhone == enable) return;
+        watchingPhone = enable;
+        CapabilityClient client = Wearable.getCapabilityClient(this);
+        if (enable) client.addListener(phoneChanges, CompanionLink.PHONE_CAPABILITY);
+        else client.removeListener(phoneChanges, CompanionLink.PHONE_CAPABILITY);
+    }
+
     private static String format(long at, DateTimeFormatter f) {
         return f.format(Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault()));
     }
@@ -276,14 +294,14 @@ public final class WatchActivity extends Activity {
             actionButton(s, group, "review", 0, "已复核");
             actionButton(s, group, "take", 0, "已服药");
             actionButton(s, group, "skip", 0, "跳过");
-            if (group.doses.stream().anyMatch(d -> d.allows("snooze", group.today))) {
+            if (group.doses.stream().anyMatch(d -> d.allows("snooze"))) {
                 button("延后", () -> { delay = true; top(); reload(); });
             }
             button("返回剂次", this::home);
         }
     }
     private void actionButton(ViewState s, DoseBook.Group group, String verb, int minutes, String text) {
-        int[] ids = group.doses.stream().filter(d -> d.allows(verb, group.today)).mapToInt(d -> d.id).toArray();
+        int[] ids = group.doses.stream().filter(d -> d.allows(verb)).mapToInt(d -> d.id).toArray();
         if (ids.length == 0) return;
         button(text + (ids.length > 1 ? " · " + ids.length + " 项" : ""), () -> {
             long at = System.currentTimeMillis();

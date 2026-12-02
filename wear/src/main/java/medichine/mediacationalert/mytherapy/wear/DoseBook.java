@@ -13,6 +13,7 @@ import java.util.Calendar;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
@@ -33,18 +34,20 @@ final class DoseBook {
         final long scheduled, trigger;
         final int id;
         final Phase phase;
+        final boolean actionableDay;
 
-        Dose(JSONObject plan, JSONObject state, long scheduled, long now, boolean today) throws JSONException {
+        Dose(JSONObject plan, JSONObject state, long scheduled, long now, boolean actionableDay) throws JSONException {
             this.plan = plan;
             this.state = state;
             this.scheduled = scheduled;
+            this.actionableDay = actionableDay;
             id = plan.getInt("id");
             long taken = state.optLong("takenAt");
             long snooze = state.optLong("snoozedUntil");
             if (taken > 0) {
                 trigger = ReminderSchedule.reviewDueAtMillis(scheduled, taken);
                 phase = state.optBoolean("reviewed") ? Phase.REVIEWED
-                        : today && trigger <= now ? Phase.REVIEW_DUE : Phase.TAKEN;
+                        : actionableDay && trigger <= now ? Phase.REVIEW_DUE : Phase.TAKEN;
             } else if (state.optBoolean("skipped")) {
                 phase = Phase.SKIPPED;
                 trigger = 0;
@@ -54,8 +57,8 @@ final class DoseBook {
             }
         }
 
-        boolean allows(String action, boolean today) {
-            if (!today) return false;
+        boolean allows(String action) {
+            if (!actionableDay) return false;
             switch (action) {
                 case "review": return phase == Phase.REVIEW_DUE;
                 case "snooze": return phase == Phase.DUE;
@@ -85,7 +88,7 @@ final class DoseBook {
             }
             JSONArray ids = new JSONArray(), items = new JSONArray();
             for (Dose dose : doses) {
-                if (!displayed.contains(dose.id) || !dose.allows(verb, today)) continue;
+                if (!displayed.contains(dose.id) || !dose.allows(verb)) continue;
                 ids.put(dose.id);
                 items.put(new JSONObject().put("id", dose.id).put("title", dose.plan.getString("title"))
                         .put("dose", dose.plan.get("dose")));
@@ -98,13 +101,16 @@ final class DoseBook {
 
     final Map<String, Group> groups = new LinkedHashMap<>();
     final long nextWake;
+    final long nextDay;
+    final long cleanupAt;
 
     DoseBook(JSONObject snapshot, JSONArray edits, long now, ZoneId zone) throws JSONException {
         LocalDate today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate();
         long start = today.atStartOfDay(zone).toInstant().toEpochMilli();
         long end = today.plusDays(7).atStartOfDay(zone).toInstant().toEpochMilli() - 1;
-        long tomorrow = today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli();
-        long next = tomorrow;
+        nextDay = today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli();
+        long next = Long.MAX_VALUE;
+        boolean hasDue = false;
         Map<String, JSONObject> states = index(snapshot.getJSONArray("states"));
         for (int i = 0; i < edits.length(); i++) {
             JSONObject entry = edits.getJSONObject(i);
@@ -112,10 +118,20 @@ final class DoseBook {
             JSONArray ids = entry.optJSONArray("remaining");
             if (ids == null) ids = action.getJSONArray("ids");
             for (int j = 0; j < ids.length(); j++) {
-                String key = key(ids.getInt(j), action.getString("scheduledAt"));
+                int id = ids.getInt(j);
+                String stamp = action.getString("scheduledAt");
+                String key = key(id, stamp);
                 JSONObject state = states.get(key);
-                if (state == null) states.put(key, state = new JSONObject());
+                if (state == null) states.put(key, state = new JSONObject().put("id", id).put("scheduledAt", stamp));
                 apply(state, action);
+            }
+        }
+        Map<Integer, List<Calendar>> carriedSnoozes = new LinkedHashMap<>();
+        for (JSONObject state : states.values()) {
+            if (state.optLong("snoozedUntil") < start || state.optLong("takenAt") > 0 || state.optBoolean("skipped")) continue;
+            Calendar scheduled = ReminderSchedule.parseScheduledAt(state.getString("scheduledAt"));
+            if (scheduled.getTimeInMillis() < start) {
+                carriedSnoozes.computeIfAbsent(state.getInt("id"), k -> new ArrayList<>()).add(scheduled);
             }
         }
         Map<Long, Group> chronological = new TreeMap<>();
@@ -127,21 +143,36 @@ final class DoseBook {
             Reminder reminder = new Reminder(plan.getInt("id"), plan.getString("title"), plan.getString("date"),
                     rawTimes, plan.getString("repeat"), "1", plan.getString("repeatType"),
                     plan.getString("active"), plan.optDouble("dose", 1), "", "", plan.getString("end"), rawTimes);
-            for (Calendar occurrence : ReminderSchedule.occurrencesBetween(reminder, start, end)) {
+            int id = reminder.getID();
+            List<Calendar> occurrences = ReminderSchedule.occurrencesBetween(reminder, start, end);
+            for (Calendar snoozed : carriedSnoozes.getOrDefault(id, Collections.emptyList())) {
+                if (ReminderSchedule.hasOccurrenceAt(reminder, ReminderSchedule.format(snoozed))) occurrences.add(snoozed);
+            }
+            for (Calendar occurrence : occurrences) {
                 long scheduled = occurrence.getTimeInMillis();
                 String stamp = ReminderSchedule.format(occurrence);
-                boolean isToday = scheduled < tomorrow;
+                JSONObject state = states.get(key(id, stamp));
+                boolean isToday = scheduled >= start && scheduled < nextDay;
                 Group group = chronological.computeIfAbsent(scheduled, k -> new Group(stamp, isToday));
-                int id = reminder.getID();
                 if (group.doses.stream().anyMatch(d -> d.id == id)) continue;
-                Dose dose = new Dose(plan, states.getOrDefault(key(id, stamp), new JSONObject()),
-                        scheduled, now, isToday);
+                Dose dose = new Dose(plan, state == null ? new JSONObject() : state, scheduled, now, scheduled < nextDay);
                 group.doses.add(dose);
-                if (dose.phase != Phase.REVIEWED && dose.trigger > now) next = Math.min(next, dose.trigger);
+                if (dose.phase == Phase.DUE || dose.phase == Phase.REVIEW_DUE) hasDue = true;
+                if (dose.phase != Phase.REVIEWED && dose.trigger > now
+                        && (dose.phase != Phase.TAKEN || !dose.actionableDay || dose.trigger < nextDay)) {
+                    next = Math.min(next, dose.trigger);
+                }
+            }
+            // The list shows seven days, but an offline watch must also arm a later course or monthly dose.
+            if (next > end) {
+                long from = Math.max(end + 1, ReminderSchedule.parseDate(reminder.getDate()).getTimeInMillis());
+                Calendar later = ReminderSchedule.nextOccurrenceAfter(reminder, from);
+                if (later != null) next = Math.min(next, later.getTimeInMillis());
             }
         }
         for (Group group : chronological.values()) groups.put(group.stamp, group);
-        nextWake = next;
+        nextWake = next == Long.MAX_VALUE ? 0 : next;
+        cleanupAt = hasDue && nextDay < next ? nextDay : 0;
     }
 
     static String key(int id, String stamp) { return id + "|" + stamp; }

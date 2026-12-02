@@ -14,6 +14,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import medichine.mediacationalert.mytherapy.companion.CompanionLink;
+import medichine.mediacationalert.mytherapy.utils.ReminderSchedule;
 
 final class WatchRuntime {
     static final String CHANGED = "medichine.mediacationalert.mytherapy.wear.DOSES_CHANGED";
@@ -27,8 +28,9 @@ final class WatchRuntime {
         long now = System.currentTimeMillis();
         synchronized (WatchStore.class) {
             WatchStore store = new WatchStore(c);
-            store.receive(pair, payload, now);
-            updateAlarms(c, store, pair, now);
+            DoseBook book = store.receive(pair, payload, now);
+            if (store.closing(pair)) WatchAlarms.clear(c);
+            else updateAlarms(c, pair, book);
         }
         changed(c);
     }
@@ -50,12 +52,22 @@ final class WatchRuntime {
         synchronized (WatchStore.class) {
             WatchStore store = new WatchStore(c);
             if (store.closing(expectedPair)) return;
-            DoseBook.Group group = store.book(expectedPair, at).groups.get(stamp);
+            DoseBook book = store.book(expectedPair, at);
+            DoseBook.Group group = book.groups.get(stamp);
             if (group == null) return;
             JSONObject action = group.action(verb, at, minutes, ids);
             if (action == null) return;
-            // Arm recovery first so death immediately following the journal commit cannot strand the edit.
-            WatchAlarms.schedule(c, System.currentTimeMillis() + DoseBook.MINUTE);
+            // Cover both sides of the journal commit: an existing earlier dose keeps its alarm,
+            // and a newly created snooze or review can fire even if the process dies after the write.
+            long followUp = action.getLong("until");
+            if ("take".equals(verb) && group.today) {
+                long review = ReminderSchedule.reviewDueAtMillis(group.doses.get(0).scheduled, at);
+                if (review < book.nextDay) followUp = review;
+            }
+            if (followUp > at && (book.nextWake == 0 || followUp < book.nextWake)) {
+                WatchAlarms.schedule(c, followUp);
+            }
+            WatchAlarms.retryHandoff(c, true);
             store.record(expectedPair, action);
         }
     }
@@ -69,15 +81,28 @@ final class WatchRuntime {
     static void reconcile(Context c) throws JSONException {
         String pair = CompanionLink.pairId(c);
         WatchAlarms.pairing(c, CompanionLink.pendingCode(c));
-        if (pair.isEmpty()) {
-            WatchAlarms.schedule(c, 0);
-            changed(c);
-            return;
-        }
         WatchStore store = new WatchStore(c);
         JSONArray edits;
-        synchronized (WatchStore.class) { edits = store.edits(pair); }
-        if (!CompanionLink.isDraining(c)) {
+        boolean pending;
+        synchronized (WatchStore.class) {
+            String owner = store.owner();
+            if (!owner.isEmpty() && !owner.equals(pair)) {
+                // A snapshot for another binding owns its timers. Its lifecycle handles cleanup.
+                changed(c);
+                return;
+            }
+            if (pair.isEmpty() || store.closing(pair)) {
+                if (pair.isEmpty()) WatchAlarms.cancelTimers(c);
+                else WatchAlarms.clear(c);
+                changed(c);
+                return;
+            }
+            edits = store.edits(pair);
+            updateAlarms(c, pair, store.book(pair, edits, System.currentTimeMillis()));
+            pending = unsent(edits) > 0;
+            WatchAlarms.retryHandoff(c, pending);
+        }
+        if (pending && !CompanionLink.isDraining(c)) {
             for (int i = 0; i < edits.length(); i++) {
                 JSONObject entry = edits.getJSONObject(i);
                 if (entry.optBoolean("sent")) continue;
@@ -89,21 +114,16 @@ final class WatchRuntime {
                     break;
                 }
             }
+            synchronized (WatchStore.class) {
+                if (pair.equals(store.owner()) && unsent(store.edits(pair)) == 0) WatchAlarms.retryHandoff(c, false);
+            }
         }
-        if (!pair.equals(CompanionLink.pairId(c))) return;
-        synchronized (WatchStore.class) { updateAlarms(c, store, pair, System.currentTimeMillis()); }
         changed(c);
     }
 
-    private static void updateAlarms(Context c, WatchStore store, String pair, long now) throws JSONException {
-        if (store.closing(pair)) {
-            WatchAlarms.clear(c);
-            return;
-        }
-        DoseBook book = store.book(pair, now);
-        long next = store.received(pair) == 0 ? 0 : book.nextWake;
-        if (unsent(store.edits(pair)) > 0) next = Math.min(book.nextWake, now + DoseBook.MINUTE);
-        WatchAlarms.schedule(c, next);
+    private static void updateAlarms(Context c, String pair, DoseBook book) {
+        WatchAlarms.schedule(c, book.nextWake);
+        WatchAlarms.cleanupAt(c, book.cleanupAt);
         WatchAlarms.display(c, pair, book);
     }
 

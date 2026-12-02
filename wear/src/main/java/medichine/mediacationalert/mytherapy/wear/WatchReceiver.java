@@ -16,12 +16,16 @@ public final class WatchReceiver extends BroadcastReceiver {
         long at = System.currentTimeMillis();
         WatchRuntime.WORK.execute(() -> {
             try {
-                if (ACTION.equals(intent.getAction())) {
+                String action = intent.getAction();
+                if (ACTION.equals(action)) {
                     WatchRuntime.click(app, intent.getStringExtra("pair"), intent.getStringExtra("stamp"),
                             intent.getStringExtra("verb"), intent.getIntExtra("minutes", 0),
                             intent.getIntArrayExtra("ids"), at);
+                } else if (!CompanionLink.ACTION_CHANGED.equals(action)) {
+                    // A timer fired, or a system event may have removed or retimed the alarms.
+                    WatchAlarms.forgetSchedule();
                 }
-                if (Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction()) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) {
+                if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
                     WatchAlarms.forgetDisplayed(app);
                     CompanionLink.refresh(app);
                 }

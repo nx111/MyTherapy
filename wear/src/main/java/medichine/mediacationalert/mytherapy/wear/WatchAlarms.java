@@ -12,6 +12,7 @@ import android.media.AudioAttributes;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
 
 import java.util.HashMap;
@@ -21,7 +22,10 @@ final class WatchAlarms {
     static final String CHANNEL = "doses";
     private static final int DOSE = 11;
     private static final int PAIR = 12;
+    private static final int REMINDER = 1, FALLBACK = 2, CLEANUP = 3, HANDOFF = 4;
     private static final int IMMUTABLE = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+    private static long armedReminder = -1;
+    private static boolean armedExactly;
 
     static boolean exact(Context c) {
         return Build.VERSION.SDK_INT < 31 || c.getSystemService(AlarmManager.class).canScheduleExactAlarms();
@@ -31,23 +35,65 @@ final class WatchAlarms {
         return PendingIntent.getBroadcast(c, id, new Intent(c, WatchReceiver.class), IMMUTABLE);
     }
 
-    static void schedule(Context c, long next) {
+    static synchronized void forgetSchedule() { armedReminder = -1; }
+
+    static synchronized void schedule(Context c, long next) {
+        boolean canUseExact = next != 0 && exact(c);
+        if (next == armedReminder && canUseExact == armedExactly) return;
+        armedReminder = -1;
         AlarmManager alarms = c.getSystemService(AlarmManager.class);
-        PendingIntent exact = timer(c, 1), fallback = timer(c, 2);
+        PendingIntent reminder = timer(c, REMINDER), fallback = timer(c, FALLBACK);
         if (next == 0) {
-            alarms.cancel(exact);
+            alarms.cancel(reminder);
             alarms.cancel(fallback);
+            armedReminder = 0;
+            armedExactly = false;
             return;
         }
-        // Keep an independent inexact alarm: revoking exact access kills the process and deletes exact alarms.
-        alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, fallback);
-        if (exact(c)) {
+        // On Android 12+ revocation kills the process and removes its exact alarms.
+        // Give the exact delivery time to replace this backup before it wakes the watch.
+        if (canUseExact) {
+            if (Build.VERSION.SDK_INT >= 31) {
+                alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next + DoseBook.MINUTE, fallback);
+            } else {
+                alarms.cancel(fallback);
+            }
             try {
-                alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, exact);
+                // Closely spaced audible reminders must also fire during Doze's allow-while-idle quota.
+                alarms.setAlarmClock(new AlarmManager.AlarmClockInfo(next, open(c, "", "", false)), reminder);
+                armedReminder = next;
+                armedExactly = true;
+                return;
             } catch (SecurityException ignored) {
                 // Permission can be revoked between the check and the call.
             }
         }
+        alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, fallback);
+        armedReminder = next;
+        armedExactly = false;
+    }
+
+    static void cleanupAt(Context c, long midnight) {
+        AlarmManager alarms = c.getSystemService(AlarmManager.class);
+        PendingIntent cleanup = timer(c, CLEANUP);
+        if (midnight == 0) alarms.cancel(cleanup);
+        else alarms.set(AlarmManager.RTC, midnight, cleanup);
+    }
+
+    static void retryHandoff(Context c, boolean pending) {
+        AlarmManager alarms = c.getSystemService(AlarmManager.class);
+        PendingIntent retry = timer(c, HANDOFF);
+        if (pending) {
+            alarms.set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + 15 * DoseBook.MINUTE, retry);
+        } else {
+            alarms.cancel(retry);
+        }
+    }
+
+    static void cancelTimers(Context c) {
+        schedule(c, 0);
+        cleanupAt(c, 0);
+        retryHandoff(c, false);
     }
 
     static void channel(Context c) {
@@ -146,7 +192,7 @@ final class WatchAlarms {
     }
 
     static void clear(Context c) {
-        schedule(c, 0);
+        cancelTimers(c);
         c.getSystemService(NotificationManager.class).cancelAll();
         forgetDisplayed(c);
     }
