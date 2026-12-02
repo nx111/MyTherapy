@@ -16,10 +16,15 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.VibrationAttributes;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 
 import java.util.List;
 
 public class ReminderRingService extends Service {
+    public static final String PREF_LOW_VOLUME_VIBRATION_THRESHOLD = "low_volume_vibration_threshold";
+
     private static final String ACTION_START = "medichine.mediacationalert.mytherapy.ACTION_START_RING";
     private static final String ACTION_STOP = "medichine.mediacationalert.mytherapy.ACTION_STOP_RING";
     private static final String EXTRA_SCHEDULED_AT = "scheduled_at";
@@ -30,10 +35,17 @@ public class ReminderRingService extends Service {
     private static final String KEY_LAST_START_AT = "last_start_at";
     private static final long MAX_RING_MILLIS = 30000L;
     private static final long DUPLICATE_START_WINDOW_MILLIS = 45000L;
+    private static final long VOLUME_CHECK_INTERVAL_MILLIS = 500L;
+    private static final long[] VIBRATION_PATTERN = {0, 500, 1000};
+    private static final AudioAttributes ALARM_AUDIO_ATTRIBUTES = new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build();
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable timeoutStopRunnable = this::handleRingTimeout;
     private Ringtone ringtone;
+    private Vibrator activeVibrator;
     private boolean foregroundStarted;
     private boolean ringTimedOut;
     private String currentScheduledAt;
@@ -125,14 +137,15 @@ public class ReminderRingService extends Service {
         rememberStart(scheduledAt);
         startForeground(AlarmReceiver.notificationIdFor(scheduledAt), notification);
         foregroundStarted = true;
+        stopAlert();
         if (isQuiet(scheduledAt)) {
-            stopRingtone();
             stopSelf();
             return START_NOT_STICKY;
         }
-        playAlarmRingtone();
-        handler.removeCallbacksAndMessages(null);
+        AudioManager audioManager = getSystemService(AudioManager.class);
+        playAlarmRingtone(audioManager);
         handler.postDelayed(timeoutStopRunnable, MAX_RING_MILLIS);
+        startLowVolumeVibration(audioManager);
         return START_NOT_STICKY;
     }
 
@@ -187,9 +200,7 @@ public class ReminderRingService extends Service {
         return ids;
     }
 
-    private void playAlarmRingtone() {
-        stopRingtone();
-        AudioManager audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+    private void playAlarmRingtone(AudioManager audioManager) {
         if (audioManager != null && audioManager.getRingerMode() != AudioManager.RINGER_MODE_NORMAL) {
             return;
         }
@@ -201,17 +212,61 @@ public class ReminderRingService extends Service {
         if (ringtone == null) {
             return;
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            AudioAttributes attributes = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build();
-            ringtone.setAudioAttributes(attributes);
-        }
+        ringtone.setAudioAttributes(ALARM_AUDIO_ATTRIBUTES);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             ringtone.setLooping(true);
         }
         ringtone.play();
+    }
+
+    private void startLowVolumeVibration(AudioManager audioManager) {
+        int threshold = new Prefs(this).getInt(PREF_LOW_VOLUME_VIBRATION_THRESHOLD, 0);
+        if (threshold <= 0 || audioManager == null) {
+            return;
+        }
+        Vibrator vibrator = getSystemService(Vibrator.class);
+        if (vibrator != null && vibrator.hasVibrator()) {
+            checkAlarmVolume(audioManager, vibrator, threshold);
+        }
+    }
+
+    private void checkAlarmVolume(AudioManager audioManager, Vibrator vibrator, int threshold) {
+        int volume = audioManager.getStreamVolume(AudioManager.STREAM_ALARM);
+        int maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM);
+        if (volume * 100 < maxVolume * threshold) {
+            if (activeVibrator == null) {
+                vibrateForAlarm(vibrator);
+                activeVibrator = vibrator;
+            }
+        } else {
+            stopVibration();
+        }
+        handler.postDelayed(() -> checkAlarmVolume(audioManager, vibrator, threshold),
+                VOLUME_CHECK_INTERVAL_MILLIS);
+    }
+
+    private void vibrateForAlarm(Vibrator vibrator) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            vibrator.vibrate(VibrationEffect.createWaveform(VIBRATION_PATTERN, 0),
+                    VibrationAttributes.createForUsage(VibrationAttributes.USAGE_ALARM));
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            vibrator.vibrate(VibrationEffect.createWaveform(VIBRATION_PATTERN, 0), ALARM_AUDIO_ATTRIBUTES);
+        } else {
+            vibrator.vibrate(VIBRATION_PATTERN, 0, ALARM_AUDIO_ATTRIBUTES);
+        }
+    }
+
+    private void stopVibration() {
+        if (activeVibrator != null) {
+            activeVibrator.cancel();
+            activeVibrator = null;
+        }
+    }
+
+    private void stopAlert() {
+        handler.removeCallbacksAndMessages(null);
+        stopRingtone();
+        stopVibration();
     }
 
     private boolean isDuplicateStart(String scheduledAt) {
@@ -262,8 +317,7 @@ public class ReminderRingService extends Service {
 
     @Override
     public void onDestroy() {
-        handler.removeCallbacksAndMessages(null);
-        stopRingtone();
+        stopAlert();
         foregroundStarted = false;
         String scheduledAt = currentScheduledAt;
         int[] confirmationReminderIds = currentConfirmationReminderIds;

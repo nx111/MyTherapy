@@ -168,6 +168,9 @@
     <string name="system_settings">System settings</string>
     <string name="system_settings_ready">System settings are ready</string>
     <string name="reminder_ringtone">Reminder ringtone</string>
+    <string name="low_alarm_volume_vibration">Vibrate at low alarm volume</string>
+    <string name="low_alarm_volume_vibration_threshold">Vibrate when system alarm volume is below</string>
+    <string name="low_alarm_volume_vibration_off">Off</string>
     <string name="default_ringtone">Default ringtone</string>
     <string name="default_ringtone_format">Default: %1$s</string>
     <string name="silent">Silent</string>

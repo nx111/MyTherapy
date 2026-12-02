@@ -148,6 +148,9 @@
     <string name="system_settings">系统设置</string>
     <string name="system_settings_ready">系统设置已符合要求</string>
     <string name="reminder_ringtone">提醒铃声</string>
+    <string name="low_alarm_volume_vibration">低音量时振动</string>
+    <string name="low_alarm_volume_vibration_threshold">系统闹钟音量低于所选值时振动</string>
+    <string name="low_alarm_volume_vibration_off">关闭</string>
     <string name="default_ringtone">默认铃声</string>
     <string name="default_ringtone_format">默认：%1$s</string>
     <string name="silent">静音</string>
