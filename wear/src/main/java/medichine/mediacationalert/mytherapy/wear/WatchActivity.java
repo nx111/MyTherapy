@@ -2,6 +2,10 @@ package medichine.mediacationalert.mytherapy.wear;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.KeyguardManager;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -37,16 +41,20 @@ import java.util.Locale;
 public final class WatchActivity extends Activity {
     private static final int ACCENT = 0xff99e7d3;
     private static final int SOFT = 0xffb5c6c1;
+    private static final int NOTIFICATION_PERMISSION = 1;
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm", Locale.US);
     private static final DateTimeFormatter DAY_TIME = DateTimeFormatter.ofPattern("M月d日 HH:mm", Locale.CHINA);
 
     private ScrollView scroll;
     private LinearLayout column;
-    private String selected = "", selectedPair = "";
+    private String selected = "", selectedPair = "", alarmTag = "";
     private boolean delay, settings, confirmUnpair, active, loading, invalidated;
     private int limit = 8;
     private final Handler handler = new Handler(android.os.Looper.getMainLooper());
-    private final Runnable tick = this::reload;
+    private final Runnable tick = () -> {
+        WatchRuntime.wake(this);
+        reload();
+    };
     private boolean watchingPhone;
     private final CapabilityClient.OnCapabilityChangedListener phoneChanges = info -> reload();
     private final BroadcastReceiver updates = new BroadcastReceiver() {
@@ -78,6 +86,7 @@ public final class WatchActivity extends Activity {
             selectedPair = saved.getString("pair", "");
             delay = saved.getBoolean("delay");
             settings = saved.getBoolean("settings");
+            alarmMode(saved.getString(WatchAlarms.EXTRA_ALARM_TAG, ""));
         }
         label("正在读取用药计划", 15, SOFT);
     }
@@ -88,23 +97,35 @@ public final class WatchActivity extends Activity {
         state.putString("stamp", selected);
         state.putBoolean("delay", delay);
         state.putBoolean("settings", settings);
+        state.putString(WatchAlarms.EXTRA_ALARM_TAG, alarmTag);
     }
     private void readIntent(Intent i) {
         selected = i.getStringExtra("stamp") == null ? "" : i.getStringExtra("stamp");
         selectedPair = i.getStringExtra("pair") == null ? "" : i.getStringExtra("pair");
         delay = i.getBooleanExtra("delay", false);
         settings = confirmUnpair = false;
+        String tag = i.getComponent() != null && WatchAlarms.ALARM_ENTRY.equals(i.getComponent().getClassName())
+                ? i.getStringExtra(WatchAlarms.EXTRA_ALARM_TAG) : null;
+        alarmMode(tag == null ? "" : tag);
+    }
+
+    private void alarmMode(String tag) {
+        alarmTag = tag;
+        setShowWhenLocked(!tag.isEmpty());
+        setTurnScreenOn(!tag.isEmpty());
     }
     @Override protected void onNewIntent(Intent i) {
         super.onNewIntent(i);
         setIntent(i);
         readIntent(i);
+        WatchRingService.retryWhenVisible(this, alarmTag);
         top();
         reload();
     }
     @Override protected void onResume() {
         super.onResume();
         active = true;
+        WatchRingService.retryWhenVisible(this, alarmTag);
         IntentFilter filter = new IntentFilter(WatchRuntime.CHANGED);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(updates, filter, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(updates, filter);
@@ -171,6 +192,24 @@ public final class WatchActivity extends Activity {
     private void render(ViewState s) {
         int y = scroll.getScrollY();
         column.removeAllViews();
+        if (!alarmTag.isEmpty()) {
+            DoseBook.Group group = s.pair.equals(selectedPair) ? s.book.groups.get(selected) : null;
+            KeyguardManager keyguard = getSystemService(KeyguardManager.class);
+            boolean due = group != null && group.doses.stream().anyMatch(d ->
+                    alarmTag.endsWith("|" + d.phase.name()));
+            if (!due) {
+                alarmMode("");
+                if (keyguard.isDeviceLocked()) { finish(); return; }
+            } else if (keyguard.isDeviceLocked()) {
+                title("用药提醒");
+                button("解锁查看", () -> keyguard.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
+                    @Override public void onDismissSucceeded() { reload(); }
+                }));
+                button("停止响铃", () -> { WatchRingService.dismiss(alarmTag); finish(); });
+                return;
+            }
+        }
+        if (!s.pair.isEmpty() && s.code.isEmpty()) requestNotifications(true);
         if (!s.pair.equals(selectedPair)) {
             selected = "";
             delay = confirmUnpair = false;
@@ -200,6 +239,10 @@ public final class WatchActivity extends Activity {
             label(s.received == 0 ? "正在同步用药计划" : "最近同步 " + format(s.received, DAY_TIME), 13, SOFT);
             button("立即同步", () -> work(() -> CompanionLink.refresh(this)));
             permissions();
+            Intent fullScreen = new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", packageUri());
+            if (Build.VERSION.SDK_INT >= 34 && fullScreen.resolveActivity(getPackageManager()) != null) {
+                button("设置锁屏提醒", () -> launch(fullScreen));
+            }
             if (!s.draining) {
                 if (confirmUnpair) {
                     label("待同步操作送达后解除绑定？", 15, Color.WHITE);
@@ -223,6 +266,7 @@ public final class WatchActivity extends Activity {
             selected = "";
             title("用药提醒");
             button(s.account + " · 待同步 " + s.pending, () -> { settings = true; top(); reload(); });
+            permissions();
             if (s.received == 0) {
                 label("正在同步用药计划", 16, SOFT);
                 button("重新同步", () -> work(() -> CompanionLink.refresh(this)));
@@ -248,7 +292,6 @@ public final class WatchActivity extends Activity {
                 }
                 if (shown < s.book.groups.size()) button("更多剂次", () -> { limit += 8; reload(); });
             }
-            permissions();
         }
         scroll.post(() -> scroll.scrollTo(0, y));
     }
@@ -282,6 +325,11 @@ public final class WatchActivity extends Activity {
     }
     private void detail(ViewState s, DoseBook.Group group) {
         title(format(group.doses.get(0).scheduled, group.today ? CLOCK : DAY_TIME));
+        if (!alarmTag.isEmpty()) button("停止响铃", () -> {
+            WatchRingService.dismiss(alarmTag);
+            alarmMode("");
+            reload();
+        });
         for (DoseBook.Dose d : group.doses) {
             label(d.label(), 17, Color.WHITE);
             label(phase(d), 13, ACCENT);
@@ -311,23 +359,48 @@ public final class WatchActivity extends Activity {
     }
 
     private void permissions() {
-        if (!WatchAlarms.enabled(this)) button("开启提醒通知", () -> {
-            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED && !getPreferences(0).getBoolean("asked", false)) {
-                getPreferences(0).edit().putBoolean("asked", true).apply();
-                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
-            } else {
-                Intent settings = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                        .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
-                launch(settings);
-            }
-        });
+        NotificationChannel doses = WatchAlarms.channel(this);
+        Intent notifications = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+        if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) {
+            button("开启提醒通知", () -> { if (!requestNotifications(false)) launch(notifications); });
+        } else if (doses.getImportance() < NotificationManager.IMPORTANCE_HIGH || doses.getSound() == null) {
+            Intent channel = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, WatchAlarms.CHANNEL);
+            button("设置提醒弹窗和声音", () -> launch(channel, notifications));
+        }
         if (!WatchAlarms.exact(this)) button("允许准时提醒", () -> launch(
-                new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:" + getPackageName()))));
+                new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, packageUri())));
     }
-    private void launch(Intent intent) {
-        if (intent.resolveActivity(getPackageManager()) != null) startActivity(intent);
-        else startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+
+    private boolean requestNotifications(boolean automatic) {
+        String permission = Manifest.permission.POST_NOTIFICATIONS;
+        if (Build.VERSION.SDK_INT < 33 || checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) return false;
+        if (getPreferences(0).getBoolean("asked", false) && (automatic || !shouldShowRequestPermissionRationale(permission))) {
+            return false;
+        }
+        getPreferences(0).edit().putBoolean("asked", true).apply();
+        requestPermissions(new String[]{permission}, NOTIFICATION_PERMISSION);
+        return true;
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == NOTIFICATION_PERMISSION) {
+            WatchRuntime.wake(this);
+            reload();
+        }
+    }
+
+    private Uri packageUri() { return Uri.fromParts("package", getPackageName(), null); }
+
+    private void launch(Intent... intents) {
+        for (Intent intent : intents) {
+            try { startActivity(intent); return; }
+            catch (ActivityNotFoundException ignored) { }
+        }
+        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()));
     }
     private interface Task { void run() throws Exception; }
     private void work(Task task) {
@@ -344,7 +417,14 @@ public final class WatchActivity extends Activity {
     }
 
     private void top() { scroll.scrollTo(0, 0); }
-    private void home() { selected = ""; settings = delay = confirmUnpair = false; top(); reload(); }
+    private void home() {
+        WatchRingService.dismiss(alarmTag);
+        alarmMode("");
+        selected = "";
+        settings = delay = confirmUnpair = false;
+        top();
+        reload();
+    }
     @Override public void onBackPressed() {
         if (delay) { delay = false; top(); reload(); }
         else if (settings || !selected.isEmpty()) home();

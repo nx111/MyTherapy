@@ -15,11 +15,22 @@ import android.os.Build;
 import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 final class WatchAlarms {
     static final String CHANNEL = "doses";
+    static final String ALARM_ENTRY = "medichine.mediacationalert.mytherapy.wear.WatchAlarm";
+    static final String EXTRA_TRIGGER = "trigger";
+    static final String EXTRA_ALARM_TAG = "alarmTag";
+    static final AudioAttributes AUDIO = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
+    private static final String ALERTED = "alerted";
+    // A sync or app launch can reconcile a just-due dose before its timer is delivered.
+    private static final long RECENT = 2 * DoseBook.MINUTE;
     private static final int DOSE = 11;
     private static final int PAIR = 12;
     private static final int REMINDER = 1, FALLBACK = 2, CLEANUP = 3, HANDOFF = 4;
@@ -35,6 +46,11 @@ final class WatchAlarms {
         return PendingIntent.getBroadcast(c, id, new Intent(c, WatchReceiver.class), IMMUTABLE);
     }
 
+    private static PendingIntent reminderTimer(Context c, int id, long trigger) {
+        return PendingIntent.getBroadcast(c, id,
+                new Intent(c, WatchReceiver.class).putExtra(EXTRA_TRIGGER, trigger), IMMUTABLE);
+    }
+
     static synchronized void forgetSchedule() { armedReminder = -1; }
 
     static synchronized void schedule(Context c, long next) {
@@ -42,7 +58,7 @@ final class WatchAlarms {
         if (next == armedReminder && canUseExact == armedExactly) return;
         armedReminder = -1;
         AlarmManager alarms = c.getSystemService(AlarmManager.class);
-        PendingIntent reminder = timer(c, REMINDER), fallback = timer(c, FALLBACK);
+        PendingIntent reminder = reminderTimer(c, REMINDER, next), fallback = reminderTimer(c, FALLBACK, next);
         if (next == 0) {
             alarms.cancel(reminder);
             alarms.cancel(fallback);
@@ -96,25 +112,33 @@ final class WatchAlarms {
         retryHandoff(c, false);
     }
 
-    static void channel(Context c) {
-        NotificationChannel channel = new NotificationChannel(CHANNEL, "服药提醒", NotificationManager.IMPORTANCE_HIGH);
+    static NotificationChannel channel(Context c) {
+        NotificationManager manager = c.getSystemService(NotificationManager.class);
+        NotificationChannel channel = manager.getNotificationChannel(CHANNEL);
+        if (channel != null) return channel;
+        channel = new NotificationChannel(CHANNEL, "服药提醒", NotificationManager.IMPORTANCE_HIGH);
         channel.enableVibration(true);
-        channel.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
-                new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build());
-        c.getSystemService(NotificationManager.class).createNotificationChannel(channel);
+        channel.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM), AUDIO);
+        manager.createNotificationChannel(channel);
+        return manager.getNotificationChannel(CHANNEL);
     }
 
-    static boolean enabled(Context c) {
-        NotificationManager nm = c.getSystemService(NotificationManager.class);
-        NotificationChannel channel = nm.getNotificationChannel(CHANNEL);
-        return nm.areNotificationsEnabled() && (channel == null || channel.getImportance() != NotificationManager.IMPORTANCE_NONE);
+    static PendingIntent dismiss(Context c, String tag) {
+        Intent intent = new Intent(c, WatchReceiver.class).setAction(WatchReceiver.DISMISS)
+                .setData(Uri.fromParts("mytherapy-alarm", tag, null)).putExtra(EXTRA_ALARM_TAG, tag);
+        return PendingIntent.getBroadcast(c, 0, intent, IMMUTABLE);
     }
 
     private static PendingIntent open(Context c, String pair, String stamp, boolean snooze) {
-        Intent open = new Intent(c, WatchActivity.class)
+        return open(c, pair, stamp, snooze, "");
+    }
+
+    private static PendingIntent open(Context c, String pair, String stamp, boolean snooze, String alarmTag) {
+        Intent open = new Intent().setClassName(c, alarmTag.isEmpty() ? WatchActivity.class.getName() : ALARM_ENTRY)
                 .setData(new Uri.Builder().scheme("mytherapy").authority("watch").appendPath(pair).appendPath(stamp)
-                        .appendPath(snooze ? "delay" : "detail").build())
-                .putExtra("pair", pair).putExtra("stamp", stamp).putExtra("delay", snooze);
+                        .appendPath(snooze ? "delay" : "detail").appendPath(alarmTag).build())
+                .putExtra("pair", pair).putExtra("stamp", stamp).putExtra("delay", snooze)
+                .putExtra(EXTRA_ALARM_TAG, alarmTag);
         return PendingIntent.getActivity(c, 0, open, IMMUTABLE);
     }
 
@@ -127,35 +151,51 @@ final class WatchAlarms {
         return PendingIntent.getBroadcast(c, 0, intent, IMMUTABLE);
     }
 
-    static void display(Context c, String pair, DoseBook book) {
+    static void display(Context c, String pair, DoseBook book, long now, long trigger) {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         SharedPreferences shown = c.getSharedPreferences("watch_notifications", Context.MODE_PRIVATE);
         Map<String, String> active = new HashMap<>();
-        channel(c);
-        if (enabled(c)) {
+        Set<String> previouslyAlerted = shown.getStringSet(ALERTED, Collections.emptySet());
+        Set<String> alerted = new HashSet<>();
+        boolean alarmPosted = false;
+        NotificationChannel channel = channel(c);
+        if (nm.areNotificationsEnabled() && channel.getImportance() != NotificationManager.IMPORTANCE_NONE) {
             for (DoseBook.Group group : book.groups.values()) {
                 for (DoseBook.Phase phase : new DoseBook.Phase[]{DoseBook.Phase.DUE, DoseBook.Phase.REVIEW_DUE}) {
+                    String tag = pair + "|" + group.stamp + "|" + phase.name();
                     StringBuilder body = new StringBuilder();
                     StringBuilder membership = new StringBuilder();
+                    boolean newAlarm = false;
                     for (DoseBook.Dose dose : group.doses) {
                         if (dose.phase != phase) continue;
                         if (body.length() > 0) body.append("\n");
                         body.append(dose.label());
                         membership.append(dose.id).append('/').append(dose.trigger).append(',');
+                        String occurrence = tag + "|" + dose.id + "/" + dose.trigger;
+                        if (previouslyAlerted.contains(occurrence)) alerted.add(occurrence);
+                        else if (dose.trigger == trigger || now - dose.trigger <= RECENT) {
+                            alerted.add(occurrence);
+                            newAlarm = true;
+                        }
                     }
                     if (body.length() == 0) continue;
-                    String tag = pair + "|" + group.stamp + "|" + phase.name();
                     String fingerprint = membership + body.toString();
                     active.put(tag, fingerprint);
                     // A dismissed alert stays dismissed until the due group changes.
-                    if (fingerprint.equals(shown.getString(tag, ""))) continue;
+                    if (!newAlarm && fingerprint.equals(shown.getString(tag, ""))) continue;
                     String title = group.stamp.substring(group.stamp.indexOf(' ') + 1)
                             + (phase == DoseBook.Phase.DUE ? "  该服药了" : "  请复核服药");
                     Notification.Builder note = new Notification.Builder(c, CHANNEL)
                             .setSmallIcon(R.drawable.ic_dose).setContentTitle(title).setContentText(body)
                             .setStyle(new Notification.BigTextStyle().bigText(body)).setLocalOnly(true)
                             .setCategory(Notification.CATEGORY_ALARM).setVisibility(Notification.VISIBILITY_PRIVATE)
-                            .setOnlyAlertOnce(true).setContentIntent(open(c, pair, group.stamp, false));
+                            .setOnlyAlertOnce(!newAlarm).setContentIntent(open(c, pair, group.stamp, false))
+                            .setDeleteIntent(dismiss(c, tag));
+                    if (newAlarm && !alarmPosted) {
+                        alarmPosted = true;
+                        WatchRingService.start(c, tag);
+                        note.setFullScreenIntent(open(c, pair, group.stamp, false, tag), true);
+                    }
                     if (phase == DoseBook.Phase.DUE) {
                         note.addAction(R.drawable.ic_dose, "已服药", operation(c, pair, group, phase, "take"))
                                 .addAction(R.drawable.ic_dose, "跳过", operation(c, pair, group, phase, "skip"))
@@ -170,9 +210,14 @@ final class WatchAlarms {
         for (StatusBarNotification old : nm.getActiveNotifications()) {
             if (old.getId() == DOSE && !active.containsKey(old.getTag())) nm.cancel(old.getTag(), DOSE);
         }
-        if (!shown.getAll().equals(active)) {
+        WatchRingService.retain(active.keySet());
+        Map<String, ?> previous = shown.getAll();
+        int storedKeys = active.size() + (alerted.isEmpty() ? 0 : 1);
+        if (previous.size() != storedKeys || !previous.entrySet().containsAll(active.entrySet())
+                || !previouslyAlerted.equals(alerted)) {
             SharedPreferences.Editor edit = shown.edit().clear();
             for (Map.Entry<String, String> entry : active.entrySet()) edit.putString(entry.getKey(), entry.getValue());
+            if (!alerted.isEmpty()) edit.putStringSet(ALERTED, alerted);
             edit.apply();
         }
     }
@@ -193,6 +238,7 @@ final class WatchAlarms {
 
     static void clear(Context c) {
         cancelTimers(c);
+        WatchRingService.retain(Collections.emptySet());
         c.getSystemService(NotificationManager.class).cancelAll();
         forgetDisplayed(c);
     }

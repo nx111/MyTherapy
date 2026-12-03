@@ -19,6 +19,7 @@ import medichine.mediacationalert.mytherapy.utils.ReminderSchedule;
 final class WatchRuntime {
     static final String CHANGED = "medichine.mediacationalert.mytherapy.wear.DOSES_CHANGED";
     static final ExecutorService WORK = Executors.newSingleThreadExecutor();
+    static final ExecutorService REMINDERS = Executors.newSingleThreadExecutor();
 
     static void changed(Context c) { c.sendBroadcast(new Intent(CHANGED).setPackage(c.getPackageName())); }
 
@@ -30,7 +31,7 @@ final class WatchRuntime {
             WatchStore store = new WatchStore(c);
             DoseBook book = store.receive(pair, payload, now);
             if (store.closing(pair)) WatchAlarms.clear(c);
-            else updateAlarms(c, pair, book);
+            else updateAlarms(c, pair, book, now, 0);
         }
         changed(c);
     }
@@ -79,12 +80,17 @@ final class WatchRuntime {
     }
 
     static void reconcile(Context c) throws JSONException {
+        reconcile(c, 0);
+    }
+
+    static void reconcile(Context c, long trigger) throws JSONException {
         String pair = CompanionLink.pairId(c);
-        WatchAlarms.pairing(c, CompanionLink.pendingCode(c));
+        if (trigger == 0) WatchAlarms.pairing(c, CompanionLink.pendingCode(c));
         WatchStore store = new WatchStore(c);
         JSONArray edits;
         boolean pending;
         synchronized (WatchStore.class) {
+            if (trigger != 0) WatchAlarms.forgetSchedule();
             String owner = store.owner();
             if (!owner.isEmpty() && !owner.equals(pair)) {
                 // A snapshot for another binding owns its timers. Its lifecycle handles cleanup.
@@ -98,9 +104,10 @@ final class WatchRuntime {
                 return;
             }
             edits = store.edits(pair);
-            updateAlarms(c, pair, store.book(pair, edits, System.currentTimeMillis()));
-            pending = unsent(edits) > 0;
-            WatchAlarms.retryHandoff(c, pending);
+            long now = System.currentTimeMillis();
+            updateAlarms(c, pair, store.book(pair, edits, now), now, trigger);
+            pending = trigger == 0 && unsent(edits) > 0;
+            if (trigger == 0) WatchAlarms.retryHandoff(c, pending);
         }
         if (pending && !CompanionLink.isDraining(c)) {
             for (int i = 0; i < edits.length(); i++) {
@@ -121,10 +128,10 @@ final class WatchRuntime {
         changed(c);
     }
 
-    private static void updateAlarms(Context c, String pair, DoseBook book) {
+    private static void updateAlarms(Context c, String pair, DoseBook book, long now, long trigger) {
         WatchAlarms.schedule(c, book.nextWake);
         WatchAlarms.cleanupAt(c, book.cleanupAt);
-        WatchAlarms.display(c, pair, book);
+        WatchAlarms.display(c, pair, book, now, trigger);
     }
 
     static void wake(Context c) {

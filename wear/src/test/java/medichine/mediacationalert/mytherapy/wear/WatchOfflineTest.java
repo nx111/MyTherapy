@@ -1,6 +1,8 @@
 package medichine.mediacationalert.mytherapy.wear;
 
+import android.Manifest;
 import android.app.AlarmManager;
+import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.content.Context;
@@ -8,8 +10,13 @@ import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.media.AudioManager;
+import android.media.RingtoneManager;
+import android.media.ToneGenerator;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -17,11 +24,16 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.android.controller.ServiceController;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowAlarmManager;
+import org.robolectric.shadows.ShadowPowerManager;
+import org.robolectric.shadows.ShadowToneGenerator;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.io.File;
@@ -30,6 +42,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.TimeZone;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
@@ -255,9 +268,12 @@ public class WatchOfflineTest {
         assertEquals(eight, manager.getNextAlarmClock().getTriggerTime());
     }
 
-    @Test @Config(sdk = 31, shadows = WatchLinkServiceTest.Link.class,
+    @Test @Config(sdk = 35, shadows = WatchLinkServiceTest.Link.class,
             instrumentedPackages = {"medichine.mediacationalert.mytherapy.companion", "medichine.mediacationalert.mytherapy.wear"})
     public void restoredTimersDeliverAdjacentDosesAndSurviveLosingExactAccess() throws Exception {
+        Application application = (Application) app;
+        shadowOf(application).grantPermissions(Manifest.permission.POST_NOTIFICATIONS);
+        assertEquals(PackageManager.PERMISSION_GRANTED, app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS));
         assertTrue(SystemClock.setCurrentTimeMillis(eight - DoseBook.MINUTE));
         ShadowAlarmManager.setCanScheduleExactAlarms(true);
         WatchRuntime.snapshot(app, onePlan("2/12/2026", "8:00,8:02,8:04"));
@@ -273,8 +289,17 @@ public class WatchOfflineTest {
             long at = eight + i * 2 * DoseBook.MINUTE;
             assertEquals(at, manager.getNextAlarmClock().getTriggerTime());
             SystemClock.setCurrentTimeMillis(at);
-            alarms.fireAlarm(alarms.peekNextScheduledAlarm());
-            finishBroadcast();
+            // An alarm wake must reach the watch even while the sync worker is occupied.
+            CountDownLatch releaseSync = new CountDownLatch(1);
+            WatchRuntime.WORK.submit(() -> releaseSync.await(10, TimeUnit.SECONDS));
+            try {
+                alarms.fireAlarm(alarms.peekNextScheduledAlarm());
+                finishReminder();
+                assertEquals(i + 1, notifications.getActiveNotifications().length);
+                assertAlarm(notifications, "8:0" + (i * 2));
+            } finally { releaseSync.countDown(); }
+            WatchRuntime.reconcile(app);
+            assertNull(shadowOf(application).getNextStartedService());
             assertEquals(i + 1, notifications.getActiveNotifications().length);
         }
         // Revocation removes exact alarms without sending the app a permission-change broadcast.
@@ -282,10 +307,11 @@ public class WatchOfflineTest {
         manager.cancel(alarms.peekNextScheduledAlarm().operation);
         ShadowAlarmManager.ScheduledAlarm backup = alarms.peekNextScheduledAlarm();
         assertTrue(backup.isAllowWhileIdle());
-        SystemClock.setCurrentTimeMillis(backup.getTriggerAtMs());
+        SystemClock.setCurrentTimeMillis(backup.getTriggerAtMs() + 10 * DoseBook.MINUTE);
         alarms.fireAlarm(backup);
-        finishBroadcast();
+        finishReminder();
         assertEquals(3, notifications.getActiveNotifications().length);
+        assertAlarm(notifications, "8:04");
         assertNull(manager.getNextAlarmClock());
         assertEquals(AlarmManager.RTC, alarms.peekNextScheduledAlarm().getType());
     }
@@ -295,24 +321,70 @@ public class WatchOfflineTest {
         WatchRuntime.WORK.submit(() -> {}).get(10, TimeUnit.SECONDS);
     }
 
+    private void finishReminder() throws Exception {
+        shadowOf(Looper.getMainLooper()).idle();
+        WatchRuntime.REMINDERS.submit(() -> {}).get(10, TimeUnit.SECONDS);
+    }
+
+    private void assertAlarm(NotificationManager notifications, String time) {
+        Notification notification = Arrays.stream(notifications.getActiveNotifications())
+                .map(entry -> entry.getNotification())
+                .filter(note -> note.extras.getCharSequence(Notification.EXTRA_TITLE).toString().startsWith(time))
+                .findFirst().orElseThrow(AssertionError::new);
+        assertEquals(Notification.CATEGORY_ALARM, notification.category);
+        assertNotNull(notification.fullScreenIntent);
+        Intent popup = shadowOf(notification.fullScreenIntent).getSavedIntent();
+        assertEquals(WatchAlarms.ALARM_ENTRY, popup.getComponent().getClassName());
+        Intent ringing = shadowOf((Application) app).getNextStartedService();
+        assertNotNull(ringing);
+        assertEquals(WatchRingService.class.getName(), ringing.getComponent().getClassName());
+        assertEquals(popup.getStringExtra(WatchAlarms.EXTRA_ALARM_TAG), ringing.getStringExtra(WatchAlarms.EXTRA_ALARM_TAG));
+    }
+
     @Test public void groupedNotificationActionsAndRestoredAlarmReflectPersistedState() throws Exception {
         assertEquals("NO_BRIDGING", app.getPackageManager()
                 .getApplicationInfo(app.getPackageName(), PackageManager.GET_META_DATA).metaData
                 .getString("com.google.android.wearable.notificationBridgeMode"));
-        WatchAlarms.display(app, "watch", store.book("watch", eight));
+        long overdue = eight + 3 * DoseBook.MINUTE;
+        WatchAlarms.display(app, "watch", store.book("watch", overdue), overdue, 0);
         NotificationManager manager = app.getSystemService(NotificationManager.class);
         assertEquals(1, manager.getActiveNotifications().length);
         Notification notification = manager.getActiveNotifications()[0].getNotification();
+        assertNull(notification.fullScreenIntent);
         assertEquals(3, notification.actions.length);
         assertTrue(notification.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString().contains("药2"));
         click("take", eight, 0, 1, 2);
         DoseBook restored = new WatchStore(app).book("watch", eight);
-        WatchAlarms.display(app, "watch", restored);
+        WatchAlarms.display(app, "watch", restored, eight, 0);
         assertEquals(0, manager.getActiveNotifications().length);
         WatchAlarms.schedule(app, restored.nextWake);
         AlarmManager alarms = app.getSystemService(AlarmManager.class);
         assertEquals(eight + 20 * DoseBook.MINUTE, shadowOf(alarms).getNextScheduledAlarm().triggerAtTime);
         WatchAlarms.clear(app);
         assertTrue(shadowOf(alarms).getScheduledAlarms().isEmpty());
+    }
+
+    @Test public void aWatchWithoutADefaultRingtonePlaysTheAlarmToneAndDismissalReleasesIt() throws Exception {
+        Settings.System.putString(app.getContentResolver(), Settings.System.ALARM_ALERT, null);
+        assertNull(RingtoneManager.getActualDefaultRingtoneUri(app, RingtoneManager.TYPE_ALARM));
+        WatchAlarms.display(app, "watch", store.book("watch", eight), eight, eight);
+        Intent playback = shadowOf((Application) app).getNextStartedService();
+        assertNotNull(playback);
+        ServiceController<WatchRingService> controller = Robolectric.buildService(WatchRingService.class, playback).create();
+        try {
+            AudioManager audio = controller.get().getSystemService(AudioManager.class);
+            audio.setStreamVolume(AudioManager.STREAM_ALARM, 3, 0);
+            controller.startCommand(0, 1);
+            assertEquals(1, ShadowToneGenerator.getPlayedTones().size());
+            assertEquals(ToneGenerator.TONE_CDMA_MED_L, ShadowToneGenerator.getPlayedTones().get(0).type());
+            assertEquals(Duration.ofSeconds(30), ShadowToneGenerator.getPlayedTones().get(0).duration());
+            PowerManager.WakeLock wakeLock = ShadowPowerManager.getLatestWakeLock();
+            assertTrue(wakeLock.isHeld());
+
+            WatchRingService.dismiss(playback.getStringExtra(WatchAlarms.EXTRA_ALARM_TAG));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertTrue(shadowOf(controller.get()).isStoppedBySelf());
+            assertFalse(wakeLock.isHeld());
+        } finally { controller.destroy(); }
     }
 }
