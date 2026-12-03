@@ -3,19 +3,25 @@ package medichine.mediacationalert.mytherapy.wear;
 import android.Manifest;
 import android.app.AlarmManager;
 import android.app.Application;
+import android.app.ForegroundServiceStartNotAllowedException;
 import android.app.Notification;
+import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.RingtoneManager;
 import android.media.ToneGenerator;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.os.VibrationAttributes;
+import android.os.Vibrator;
 import android.provider.Settings;
 
 import org.json.JSONArray;
@@ -32,6 +38,7 @@ import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowAlarmManager;
 import org.robolectric.shadows.ShadowPowerManager;
 import org.robolectric.shadows.ShadowToneGenerator;
+import org.robolectric.shadows.ShadowVibrator;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -469,27 +476,107 @@ public class WatchOfflineTest {
         assertTrue(shadowOf(alarms).getScheduledAlarms().isEmpty());
     }
 
-    @Test public void aWatchWithoutADefaultRingtonePlaysTheAlarmToneAndDismissalReleasesIt() throws Exception {
+    @Test public void mutedDoseChannelStillStartsAlarmVibrationAndToneUntilDismissed() throws Exception {
+        NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        NotificationChannel muted = new NotificationChannel(WatchAlarms.CHANNEL, "Doses",
+                NotificationManager.IMPORTANCE_NONE);
+        muted.setSound(null, null);
+        muted.enableVibration(false);
+        notifications.createNotificationChannel(muted);
         Settings.System.putString(app.getContentResolver(), Settings.System.ALARM_ALERT, null);
         assertNull(RingtoneManager.getActualDefaultRingtoneUri(app, RingtoneManager.TYPE_ALARM));
-        WatchAlarms.display(app, "watch", store.book("watch", eight), eight, eight);
-        Intent playback = shadowOf((Application) app).getNextStartedService();
-        assertNotNull(playback);
+        Intent playback = requestDosePlayback();
+        assertEquals(0, notifications.getActiveNotifications().length);
         ServiceController<WatchRingService> controller = Robolectric.buildService(WatchRingService.class, playback).create();
         try {
             AudioManager audio = controller.get().getSystemService(AudioManager.class);
             audio.setStreamVolume(AudioManager.STREAM_ALARM, 3, 0);
+            ShadowVibrator motor = enableVibrator(controller.get());
             controller.startCommand(0, 1);
-            assertEquals(1, ShadowToneGenerator.getPlayedTones().size());
-            assertEquals(ToneGenerator.TONE_CDMA_MED_L, ShadowToneGenerator.getPlayedTones().get(0).type());
-            assertEquals(Duration.ofSeconds(30), ShadowToneGenerator.getPlayedTones().get(0).duration());
+            assertNotNull(shadowOf(controller.get()).getLastForegroundNotification());
+            assertTrue(motor.isVibrating());
+            assertEquals(AudioAttributes.USAGE_ALARM, motor.getAudioAttributesFromLastVibration().getUsage());
+            assertAlarmTone(Duration.ofSeconds(30));
             PowerManager.WakeLock wakeLock = ShadowPowerManager.getLatestWakeLock();
             assertTrue(wakeLock.isHeld());
 
             WatchRingService.dismiss(playback.getStringExtra(WatchAlarms.EXTRA_ALARM_TAG));
             shadowOf(Looper.getMainLooper()).idle();
+            assertNull(WatchRingService.ringingTag());
             assertTrue(shadowOf(controller.get()).isStoppedBySelf());
+            assertTrue(motor.isCancelled());
+            assertFalse(motor.isVibrating());
             assertFalse(wakeLock.isHeld());
         } finally { controller.destroy(); }
+    }
+
+    @Test @Config(sdk = 35) public void disabledNotificationsAndZeroAlarmVolumeStillAllowAlarmVibration()
+            throws Exception {
+        NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        shadowOf(notifications).setNotificationsEnabled(false);
+        Settings.System.putString(app.getContentResolver(), Settings.System.ALARM_ALERT, null);
+        Intent playback = requestDosePlayback();
+        assertEquals(0, notifications.getActiveNotifications().length);
+        ServiceController<WatchRingService> controller = Robolectric.buildService(WatchRingService.class, playback).create();
+        try {
+            controller.get().getSystemService(AudioManager.class).setStreamVolume(AudioManager.STREAM_ALARM, 0, 0);
+            ShadowVibrator motor = enableVibrator(controller.get());
+            controller.startCommand(0, 1);
+            assertTrue(motor.isVibrating());
+            VibrationAttributes attributes = (VibrationAttributes) motor.getVibrationAttributesFromLastVibration();
+            assertEquals(VibrationAttributes.USAGE_ALARM, attributes.getUsage());
+            assertTrue(ShadowToneGenerator.getPlayedTones().isEmpty());
+        } finally { controller.destroy(); }
+    }
+
+    @Test @Config(sdk = 31) public void rejectedForegroundStartPlaysAndCleansUpFiniteAlarmFeedback() {
+        String tag = "rejected-dose";
+        Context rejecting = new ContextWrapper(app) {
+            @Override public ComponentName startForegroundService(Intent service) {
+                throw new ForegroundServiceStartNotAllowedException("Background start rejected");
+            }
+        };
+        app.getSystemService(AudioManager.class).setStreamVolume(AudioManager.STREAM_ALARM, 3, 0);
+        ShadowVibrator motor = enableVibrator(app);
+        try {
+            WatchRingService.start(rejecting, tag);
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(tag, WatchRingService.ringingTag());
+            assertTrue(motor.isVibrating());
+            assertAlarmTone(Duration.ofSeconds(6));
+            PowerManager.WakeLock wakeLock = ShadowPowerManager.getLatestWakeLock();
+            assertTrue(wakeLock.isHeld());
+
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(6));
+            assertNull(WatchRingService.ringingTag());
+            assertFalse(motor.isVibrating());
+            assertFalse(wakeLock.isHeld());
+        } finally {
+            WatchRingService.dismiss(tag);
+            shadowOf(Looper.getMainLooper()).idle();
+        }
+    }
+
+    private Intent requestDosePlayback() throws Exception {
+        WatchAlarms.display(app, "watch", store.book("watch", eight), eight, eight);
+        Intent playback = shadowOf((Application) app).getNextStartedService();
+        assertNotNull(playback);
+        assertEquals(WatchRingService.class.getName(), playback.getComponent().getClassName());
+        String tag = playback.getStringExtra(WatchAlarms.EXTRA_ALARM_TAG);
+        assertNotNull(tag);
+        assertEquals(tag, WatchRingService.ringingTag());
+        return playback;
+    }
+
+    private static ShadowVibrator enableVibrator(Context context) {
+        ShadowVibrator motor = shadowOf(context.getSystemService(Vibrator.class));
+        motor.setHasVibrator(true);
+        return motor;
+    }
+
+    private static void assertAlarmTone(Duration duration) {
+        assertEquals(1, ShadowToneGenerator.getPlayedTones().size());
+        assertEquals(ToneGenerator.TONE_CDMA_MED_L, ShadowToneGenerator.getPlayedTones().get(0).type());
+        assertEquals(duration, ShadowToneGenerator.getPlayedTones().get(0).duration());
     }
 }

@@ -250,7 +250,7 @@ final class WatchRuntime {
 
     private static void reconcileAlerts(Context c, String pair, DoseBook book, long now) {
         long due = WatchAlarms.unalertedTrigger(c, pair, book, now, 0, false);
-        if (due != 0 && WatchAlarms.canPresent(c)) startRefresh(c.getApplicationContext(), pair, due, null);
+        if (due != 0) startRefresh(c.getApplicationContext(), pair, due, null);
         else updateAlarms(c, pair, book, now, 0);
     }
 

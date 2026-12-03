@@ -265,6 +265,11 @@ public final class WatchActivity extends Activity {
         } else {
             selected = "";
             title("用药提醒");
+            String ringing = WatchRingService.ringingTag();
+            if (ringing != null) button("停止响铃", () -> {
+                WatchRingService.dismiss(ringing);
+                reload();
+            });
             button(s.account + " · 待同步 " + s.pending, () -> { settings = true; top(); reload(); });
             permissions();
             if (s.received == 0) {
@@ -364,11 +369,11 @@ public final class WatchActivity extends Activity {
                 .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
         if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) {
             button("开启提醒通知", () -> { if (!requestNotifications(false)) launch(notifications); });
-        } else if (doses.getImportance() < NotificationManager.IMPORTANCE_HIGH || doses.getSound() == null) {
+        } else if (doses.getImportance() < NotificationManager.IMPORTANCE_HIGH) {
             Intent channel = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())
                     .putExtra(Settings.EXTRA_CHANNEL_ID, WatchAlarms.CHANNEL);
-            button("设置提醒弹窗和声音", () -> launch(channel, notifications));
+            button("设置提醒弹窗", () -> launch(channel, notifications));
         }
         if (!WatchAlarms.exact(this)) button("允许准时提醒", () -> launch(
                 new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, packageUri())));

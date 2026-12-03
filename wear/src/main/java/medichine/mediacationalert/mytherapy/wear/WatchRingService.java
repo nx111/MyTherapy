@@ -6,15 +6,9 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
-import android.media.AudioManager;
-import android.media.Ringtone;
-import android.media.RingtoneManager;
-import android.media.ToneGenerator;
-import android.net.Uri;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -25,19 +19,20 @@ public final class WatchRingService extends Service {
     private static final String REQUEST = "request";
     private static final int NOTIFICATION = 13;
     private static final int RING_MILLIS = 30_000;
+    private static final int SHORT_RING_MILLIS = 6_000;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     private static WatchRingService running;
     private static String requestedTag;
     private static String deferredTag;
+    private static String shortRingTag;
+    private static WatchAlarmFeedback shortRing;
     private static long deferredUntil;
     private static int request;
 
     private Runnable timeout;
     private int currentRequest;
-    private Ringtone ringtone;
-    private ToneGenerator tone;
-    private PowerManager.WakeLock wakeLock;
+    private final WatchAlarmFeedback feedback = new WatchAlarmFeedback();
 
     static synchronized void start(Context context, String tag) {
         deferredTag = null;
@@ -48,11 +43,42 @@ public final class WatchRingService extends Service {
             requestedTag = tag;
             request++;
         } catch (IllegalStateException | SecurityException e) {
-            // An inexact alarm can still post a notification, but may need a visible activity to ring.
+            // Inexact delivery may not be allowed to start a foreground service on Android 12+.
             deferredTag = tag;
             deferredUntil = SystemClock.elapsedRealtime() + RING_MILLIS;
+            Context app = context.getApplicationContext();
+            MAIN.post(() -> startShortRing(app, tag));
             Log.w("WatchAlarm", "Could not start alarm playback", e);
         }
+    }
+
+    private static synchronized void startShortRing(Context app, String tag) {
+        if (!tag.equals(deferredTag) || SystemClock.elapsedRealtime() >= deferredUntil) return;
+        stopShortRing();
+        WatchAlarmFeedback playback = new WatchAlarmFeedback();
+        try {
+            if (!playback.start(app, SHORT_RING_MILLIS, false)) return;
+            shortRing = playback;
+            shortRingTag = tag;
+            WatchRuntime.changed(app);
+            MAIN.postDelayed(() -> {
+                synchronized (WatchRingService.class) {
+                    if (shortRing != playback) return;
+                    stopShortRing();
+                }
+                WatchRuntime.changed(app);
+            }, SHORT_RING_MILLIS);
+        } catch (RuntimeException e) {
+            playback.stop();
+            Log.w("WatchAlarm", "Could not play short watch alarm", e);
+        }
+    }
+
+    private static void stopShortRing() {
+        if (shortRing == null) return;
+        shortRing.stop();
+        shortRing = null;
+        shortRingTag = null;
     }
 
     static synchronized void retryWhenVisible(Context context, String tag) {
@@ -62,13 +88,21 @@ public final class WatchRingService extends Service {
     }
 
     static synchronized void retain(Set<String> activeTags) {
-        if (deferredTag != null && !activeTags.contains(deferredTag)) deferredTag = null;
+        if (deferredTag != null && !activeTags.contains(deferredTag)) dismiss(deferredTag);
+        if (shortRingTag != null && !activeTags.contains(shortRingTag)) dismiss(shortRingTag);
         if (requestedTag != null && !activeTags.contains(requestedTag)) dismiss(requestedTag);
     }
+
+    static synchronized String ringingTag() { return requestedTag == null ? shortRingTag : requestedTag; }
 
     static synchronized void dismiss(String tag) {
         if (tag == null) return;
         if (tag.equals(deferredTag)) deferredTag = null;
+        if (tag.equals(shortRingTag)) MAIN.post(() -> {
+            synchronized (WatchRingService.class) {
+                if (tag.equals(shortRingTag)) stopShortRing();
+            }
+        });
         if (!tag.equals(requestedTag)) return;
         requestedTag = null;
         MAIN.post(() -> {
@@ -103,10 +137,11 @@ public final class WatchRingService extends Service {
                 return START_NOT_STICKY;
             }
             currentRequest = incoming;
+            stopShortRing();
         }
         stopPlayback();
         try {
-            if (play(notifications)) {
+            if (feedback.start(this, RING_MILLIS, true)) {
                 timeout = () -> {
                     stopPlayback();
                     stopSelf(startId);
@@ -115,45 +150,10 @@ public final class WatchRingService extends Service {
             } else stopSelf(startId);
         } catch (RuntimeException e) {
             Log.w("WatchAlarm", "Could not play watch alarm", e);
+            stopPlayback();
             stopSelf(startId);
         }
         return START_NOT_STICKY;
-    }
-
-    private boolean play(NotificationManager notifications) {
-        NotificationChannel doses = notifications.getNotificationChannel(WatchAlarms.CHANNEL);
-        AudioManager audio = getSystemService(AudioManager.class);
-        if (!notifications.areNotificationsEnabled() || doses == null
-                || doses.getImportance() < NotificationManager.IMPORTANCE_DEFAULT || doses.getSound() == null
-                || audio.getStreamVolume(AudioManager.STREAM_ALARM) == 0 || !allowsAlarms(notifications, doses)) {
-            return false;
-        }
-
-        wakeLock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MyTherapy:watchAlarm");
-        wakeLock.acquire(RING_MILLIS + 1_000L);
-        Uri sound = doses.getSound();
-        int type = RingtoneManager.getDefaultType(sound);
-        if (type < 0 || RingtoneManager.getActualDefaultRingtoneUri(this, type) != null) {
-            ringtone = RingtoneManager.getRingtone(this, sound);
-        }
-        if (ringtone != null) {
-            ringtone.setAudioAttributes(WatchAlarms.AUDIO);
-            ringtone.setLooping(true);
-            ringtone.play();
-            return true;
-        }
-
-        // Some watches have a speaker but no default alarm ringtone installed.
-        tone = new ToneGenerator(AudioManager.STREAM_ALARM, ToneGenerator.MAX_VOLUME);
-        return tone.startTone(ToneGenerator.TONE_CDMA_MED_L, RING_MILLIS);
-    }
-
-    private static boolean allowsAlarms(NotificationManager manager, NotificationChannel channel) {
-        int filter = manager.getCurrentInterruptionFilter();
-        if (filter == NotificationManager.INTERRUPTION_FILTER_NONE) return false;
-        return filter != NotificationManager.INTERRUPTION_FILTER_PRIORITY || channel.canBypassDnd()
-                || (manager.getConsolidatedNotificationPolicy().priorityCategories
-                        & NotificationManager.Policy.PRIORITY_CATEGORY_ALARMS) != 0;
     }
 
     private void stopPlayback() {
@@ -161,18 +161,7 @@ public final class WatchRingService extends Service {
             MAIN.removeCallbacks(timeout);
             timeout = null;
         }
-        if (ringtone != null) {
-            ringtone.stop();
-            ringtone = null;
-        }
-        if (tone != null) {
-            tone.release();
-            tone = null;
-        }
-        if (wakeLock != null) {
-            if (wakeLock.isHeld()) wakeLock.release();
-            wakeLock = null;
-        }
+        feedback.stop();
     }
 
     @Override public void onDestroy() {
@@ -182,6 +171,7 @@ public final class WatchRingService extends Service {
             if (running == this) running = null;
             if (currentRequest == request) requestedTag = null;
         }
+        WatchRuntime.changed(this);
         super.onDestroy();
     }
 

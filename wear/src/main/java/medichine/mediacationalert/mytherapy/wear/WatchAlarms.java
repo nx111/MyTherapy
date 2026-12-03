@@ -8,7 +8,6 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.media.AudioAttributes;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
@@ -26,8 +25,6 @@ final class WatchAlarms {
     static final String ALARM_ENTRY = "medichine.mediacationalert.mytherapy.wear.WatchAlarm";
     static final String EXTRA_TRIGGER = "trigger";
     static final String EXTRA_ALARM_TAG = "alarmTag";
-    static final AudioAttributes AUDIO = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
     private static final String ALERTED = "alerted";
     // A sync or app launch can reconcile a just-due dose before its timer is delivered.
     private static final long RECENT = 2 * DoseBook.MINUTE;
@@ -118,7 +115,7 @@ final class WatchAlarms {
         if (channel != null) return channel;
         channel = new NotificationChannel(CHANNEL, "服药提醒", NotificationManager.IMPORTANCE_HIGH);
         channel.enableVibration(true);
-        channel.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM), AUDIO);
+        channel.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM), WatchAlarmFeedback.ALARM_AUDIO);
         manager.createNotificationChannel(channel);
         return manager.getNotificationChannel(CHANNEL);
     }
@@ -179,71 +176,70 @@ final class WatchAlarms {
         return 0;
     }
 
-    static boolean canPresent(Context c) {
-        return c.getSystemService(NotificationManager.class).areNotificationsEnabled()
-                && channel(c).getImportance() != NotificationManager.IMPORTANCE_NONE;
-    }
-
     static void display(Context c, String pair, DoseBook book, long now, long trigger) {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         SharedPreferences shown = c.getSharedPreferences("watch_notifications", Context.MODE_PRIVATE);
         Map<String, String> active = new HashMap<>();
+        Set<String> due = new HashSet<>();
         Set<String> previouslyAlerted = shown.getStringSet(ALERTED, Collections.emptySet());
         Set<String> alerted = new HashSet<>();
-        boolean alarmPosted = false;
+        boolean alarmRequested = false;
         NotificationChannel channel = channel(c);
-        if (nm.areNotificationsEnabled() && channel.getImportance() != NotificationManager.IMPORTANCE_NONE) {
-            for (DoseBook.Group group : book.groups.values()) {
-                for (DoseBook.Phase phase : new DoseBook.Phase[]{DoseBook.Phase.DUE, DoseBook.Phase.REVIEW_DUE}) {
-                    String tag = notificationTag(pair, group, phase);
-                    StringBuilder body = new StringBuilder();
-                    StringBuilder membership = new StringBuilder();
-                    boolean newAlarm = false;
-                    for (DoseBook.Dose dose : group.doses) {
-                        if (dose.phase != phase) continue;
-                        if (body.length() > 0) body.append("\n");
-                        body.append(dose.label());
-                        membership.append(dose.id).append('/').append(dose.trigger).append(',');
-                        String occurrence = occurrence(tag, dose);
-                        if (previouslyAlerted.contains(occurrence)) alerted.add(occurrence);
-                        else if (timely(dose, now, trigger)) {
-                            alerted.add(occurrence);
-                            newAlarm = true;
-                        }
+        boolean notify = nm.areNotificationsEnabled() && channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
+        for (DoseBook.Group group : book.groups.values()) {
+            for (DoseBook.Phase phase : new DoseBook.Phase[]{DoseBook.Phase.DUE, DoseBook.Phase.REVIEW_DUE}) {
+                String tag = notificationTag(pair, group, phase);
+                StringBuilder body = new StringBuilder();
+                StringBuilder membership = new StringBuilder();
+                boolean newAlarm = false;
+                for (DoseBook.Dose dose : group.doses) {
+                    if (dose.phase != phase) continue;
+                    if (body.length() > 0) body.append("\n");
+                    body.append(dose.label());
+                    membership.append(dose.id).append('/').append(dose.trigger).append(',');
+                    String occurrence = occurrence(tag, dose);
+                    if (previouslyAlerted.contains(occurrence)) alerted.add(occurrence);
+                    else if (timely(dose, now, trigger)) {
+                        alerted.add(occurrence);
+                        newAlarm = true;
                     }
-                    if (body.length() == 0) continue;
-                    String fingerprint = membership + body.toString();
-                    active.put(tag, fingerprint);
-                    // A dismissed alert stays dismissed until the due group changes.
-                    if (!newAlarm && fingerprint.equals(shown.getString(tag, ""))) continue;
-                    String title = group.stamp.substring(group.stamp.indexOf(' ') + 1)
-                            + (phase == DoseBook.Phase.DUE ? "  该服药了" : "  请复核服药");
-                    Notification.Builder note = new Notification.Builder(c, CHANNEL)
-                            .setSmallIcon(R.drawable.ic_dose).setContentTitle(title).setContentText(body)
-                            .setStyle(new Notification.BigTextStyle().bigText(body)).setLocalOnly(true)
-                            .setCategory(Notification.CATEGORY_ALARM).setVisibility(Notification.VISIBILITY_PRIVATE)
-                            .setOnlyAlertOnce(!newAlarm).setContentIntent(open(c, pair, group.stamp, false))
-                            .setDeleteIntent(dismiss(c, tag));
-                    if (newAlarm && !alarmPosted) {
-                        alarmPosted = true;
-                        WatchRingService.start(c, tag);
-                        note.setFullScreenIntent(open(c, pair, group.stamp, false, tag), true);
-                    }
-                    if (phase == DoseBook.Phase.DUE) {
-                        note.addAction(R.drawable.ic_dose, "已服药", operation(c, pair, group, phase, "take"))
-                                .addAction(R.drawable.ic_dose, "跳过", operation(c, pair, group, phase, "skip"))
-                                .addAction(R.drawable.ic_dose, "延后", open(c, pair, group.stamp, true));
-                    } else {
-                        note.addAction(R.drawable.ic_dose, "已复核", operation(c, pair, group, phase, "review"));
-                    }
-                    nm.notify(tag, DOSE, note.build());
                 }
+                if (body.length() == 0) continue;
+                due.add(tag);
+                boolean ring = newAlarm && !alarmRequested;
+                if (ring) {
+                    alarmRequested = true;
+                    WatchRingService.start(c, tag);
+                }
+                if (!notify) continue;
+                String fingerprint = membership + body.toString();
+                active.put(tag, fingerprint);
+                // A dismissed alert stays dismissed until the due group changes.
+                if (!newAlarm && fingerprint.equals(shown.getString(tag, ""))) continue;
+                String title = group.stamp.substring(group.stamp.indexOf(' ') + 1)
+                        + (phase == DoseBook.Phase.DUE ? "  该服药了" : "  请复核服药");
+                PendingIntent openDose = open(c, pair, group.stamp, false, ring ? tag : "");
+                Notification.Builder note = new Notification.Builder(c, CHANNEL)
+                        .setSmallIcon(R.drawable.ic_dose).setContentTitle(title).setContentText(body)
+                        .setStyle(new Notification.BigTextStyle().bigText(body)).setLocalOnly(true)
+                        .setCategory(Notification.CATEGORY_ALARM).setVisibility(Notification.VISIBILITY_PRIVATE)
+                        .setOnlyAlertOnce(!newAlarm).setContentIntent(openDose)
+                        .setDeleteIntent(dismiss(c, tag));
+                if (ring) note.setFullScreenIntent(openDose, true);
+                if (phase == DoseBook.Phase.DUE) {
+                    note.addAction(R.drawable.ic_dose, "已服药", operation(c, pair, group, phase, "take"))
+                            .addAction(R.drawable.ic_dose, "跳过", operation(c, pair, group, phase, "skip"))
+                            .addAction(R.drawable.ic_dose, "延后", open(c, pair, group.stamp, true));
+                } else {
+                    note.addAction(R.drawable.ic_dose, "已复核", operation(c, pair, group, phase, "review"));
+                }
+                nm.notify(tag, DOSE, note.build());
             }
         }
         for (StatusBarNotification old : nm.getActiveNotifications()) {
             if (old.getId() == DOSE && !active.containsKey(old.getTag())) nm.cancel(old.getTag(), DOSE);
         }
-        WatchRingService.retain(active.keySet());
+        WatchRingService.retain(due);
         Map<String, ?> previous = shown.getAll();
         int storedKeys = active.size() + (alerted.isEmpty() ? 0 : 1);
         if (previous.size() != storedKeys || !previous.entrySet().containsAll(active.entrySet())
