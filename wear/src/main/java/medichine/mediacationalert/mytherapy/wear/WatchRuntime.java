@@ -2,13 +2,18 @@ package medichine.mediacationalert.mytherapy.wear;
 
 import android.content.Context;
 import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
 import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -20,6 +25,33 @@ final class WatchRuntime {
     static final String CHANGED = "medichine.mediacationalert.mytherapy.wear.DOSES_CHANGED";
     static final ExecutorService WORK = Executors.newSingleThreadExecutor();
     static final ExecutorService REMINDERS = Executors.newSingleThreadExecutor();
+    static final ExecutorService PULLS = Executors.newSingleThreadExecutor();
+    static final long REFRESH_WAIT_MILLIS = 3_000;
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
+    // Guarded by WatchStore.class with the snapshot and the reminder state it protects.
+    private static RefreshWindow refresh;
+
+    private static final class RefreshWindow {
+        final String pair;
+        final PowerManager.WakeLock awake;
+        final Runnable timeout;
+        final List<Runnable> broadcasts = new ArrayList<>();
+        long trigger, requestedSequence, receivedSequence;
+
+        RefreshWindow(Context app, String pair, long trigger) {
+            this.pair = pair;
+            this.trigger = trigger;
+            awake = app.getSystemService(PowerManager.class)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MyTherapy:reminderSync");
+            awake.acquire(REFRESH_WAIT_MILLIS + 1_000);
+            timeout = () -> REMINDERS.execute(() -> {
+                synchronized (WatchStore.class) { completeRefresh(app, this); }
+            });
+        }
+
+        boolean answered() { return requestedSequence > 0 && receivedSequence >= requestedSequence; }
+    }
 
     static void changed(Context c) { c.sendBroadcast(new Intent(CHANGED).setPackage(c.getPackageName())); }
 
@@ -31,13 +63,18 @@ final class WatchRuntime {
             WatchStore store = new WatchStore(c);
             DoseBook book = store.receive(pair, payload, now);
             if (store.closing(pair)) WatchAlarms.clear(c);
-            else updateAlarms(c, pair, book, now, 0);
+            else if (refreshing(pair)) {
+                refresh.receivedSequence = Math.max(refresh.receivedSequence,
+                        payload.optLong(CompanionLink.SNAPSHOT_PULL_SEQUENCE));
+                if (refresh.answered()) completeRefresh(c, refresh);
+            } else reconcileAlerts(c, pair, book, now);
         }
         changed(c);
     }
 
     static void clear(Context c) {
         synchronized (WatchStore.class) {
+            cancelRefresh();
             new WatchStore(c).clear();
             WatchAlarms.clear(c);
         }
@@ -79,18 +116,99 @@ final class WatchRuntime {
         return count;
     }
 
-    static void reconcile(Context c) throws JSONException {
-        reconcile(c, 0);
+    static void alarm(Context app, long trigger, Runnable finished) {
+        boolean waiting = false;
+        try {
+            synchronized (WatchStore.class) {
+                WatchAlarms.forgetSchedule();
+                WatchStore store = new WatchStore(app);
+                String pair = store.owner();
+                if (pair.isEmpty() || store.closing(pair)) return;
+                long now = System.currentTimeMillis();
+                DoseBook book = store.book(pair, now);
+                long due = WatchAlarms.unalertedTrigger(app, pair, book, now, trigger, false);
+                if (due != 0) {
+                    startRefresh(app, pair, trigger, finished);
+                    waiting = true;
+                } else if (!refreshing(pair)) updateAlarms(app, pair, book, now, trigger);
+            }
+        } catch (Exception e) {
+            Log.e("WatchAlarm", "Could not read the scheduled reminder", e);
+        } finally { if (!waiting) finished.run(); }
     }
 
-    static void reconcile(Context c, long trigger) throws JSONException {
+    static void refresh(Context c, String pair) {
+        synchronized (WatchStore.class) {
+            if (!pair.isEmpty() && !new WatchStore(c).closing(pair)) {
+                startRefresh(c.getApplicationContext(), pair, 0, null);
+            }
+        }
+        wake(c);
+    }
+
+    private static boolean refreshing(String pair) { return refresh != null && refresh.pair.equals(pair); }
+
+    private static void startRefresh(Context app, String pair, long trigger, Runnable finished) {
+        if (!refreshing(pair)) {
+            cancelRefresh();
+            RefreshWindow window = new RefreshWindow(app, pair, trigger);
+            refresh = window;
+            MAIN.postDelayed(window.timeout, REFRESH_WAIT_MILLIS);
+            PULLS.execute(() -> requestSnapshot(app, window));
+        } else if (refresh.trigger == 0) refresh.trigger = trigger;
+        if (finished != null) refresh.broadcasts.add(finished);
+    }
+
+    private static void requestSnapshot(Context app, RefreshWindow window) {
+        synchronized (WatchStore.class) { if (refresh != window) return; }
+        long sequence;
+        try { sequence = CompanionLink.requestSnapshot(app, window.pair); }
+        catch (RuntimeException e) {
+            Log.w("WatchSync", "Could not request a reminder snapshot", e);
+            sequence = 0;
+        }
+        long sent = sequence;
+        REMINDERS.execute(() -> {
+            synchronized (WatchStore.class) {
+                if (refresh != window) return;
+                window.requestedSequence = sent;
+                if (sent == 0 || window.answered()) completeRefresh(app, window);
+            }
+        });
+    }
+
+    private static void completeRefresh(Context c, RefreshWindow window) {
+        if (refresh != window) return;
+        try {
+            WatchStore store = new WatchStore(c);
+            if (!window.pair.equals(store.owner()) || store.closing(window.pair)) return;
+            long now = System.currentTimeMillis();
+            DoseBook book = store.book(window.pair, now);
+            long trigger = window.trigger != 0 ? window.trigger
+                    : WatchAlarms.unalertedTrigger(c, window.pair, book, now, 0, true);
+            updateAlarms(c, window.pair, book, now, trigger);
+            changed(c);
+        } catch (Exception e) {
+            Log.e("WatchAlarm", "Could not deliver the saved reminder", e);
+        } finally { cancelRefresh(); }
+    }
+
+    static void cancelRefresh() {
+        RefreshWindow window = refresh;
+        if (window == null) return;
+        refresh = null;
+        MAIN.removeCallbacks(window.timeout);
+        if (window.awake.isHeld()) window.awake.release();
+        for (Runnable finished : window.broadcasts) finished.run();
+    }
+
+    static void reconcile(Context c) throws JSONException {
         String pair = CompanionLink.pairId(c);
-        if (trigger == 0) WatchAlarms.pairing(c, CompanionLink.pendingCode(c));
+        WatchAlarms.pairing(c, CompanionLink.pendingCode(c));
         WatchStore store = new WatchStore(c);
         JSONArray edits;
         boolean pending;
         synchronized (WatchStore.class) {
-            if (trigger != 0) WatchAlarms.forgetSchedule();
             String owner = store.owner();
             if (!owner.isEmpty() && !owner.equals(pair)) {
                 // A snapshot for another binding owns its timers. Its lifecycle handles cleanup.
@@ -104,10 +222,12 @@ final class WatchRuntime {
                 return;
             }
             edits = store.edits(pair);
-            long now = System.currentTimeMillis();
-            updateAlarms(c, pair, store.book(pair, edits, now), now, trigger);
-            pending = trigger == 0 && unsent(edits) > 0;
-            if (trigger == 0) WatchAlarms.retryHandoff(c, pending);
+            if (!refreshing(pair)) {
+                long now = System.currentTimeMillis();
+                reconcileAlerts(c, pair, store.book(pair, edits, now), now);
+            }
+            pending = unsent(edits) > 0;
+            WatchAlarms.retryHandoff(c, pending);
         }
         if (pending && !CompanionLink.isDraining(c)) {
             for (int i = 0; i < edits.length(); i++) {
@@ -126,6 +246,12 @@ final class WatchRuntime {
             }
         }
         changed(c);
+    }
+
+    private static void reconcileAlerts(Context c, String pair, DoseBook book, long now) {
+        long due = WatchAlarms.unalertedTrigger(c, pair, book, now, 0, false);
+        if (due != 0 && WatchAlarms.canPresent(c)) startRefresh(c.getApplicationContext(), pair, due, null);
+        else updateAlarms(c, pair, book, now, 0);
     }
 
     private static void updateAlarms(Context c, String pair, DoseBook book, long now, long trigger) {

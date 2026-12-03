@@ -9,6 +9,7 @@ public final class CompanionLink {
     public static final String PHONE_CAPABILITY = "mytherapy_phone";
     public static final String WATCH_CAPABILITY = "mytherapy_watch";
     public static final String MESSAGE_PATH = "/mytherapy/v1";
+    public static final String SNAPSHOT_PULL_SEQUENCE = "watchPullSeq";
 
     private CompanionLink() {}
 
@@ -75,6 +76,21 @@ public final class CompanionLink {
     }
 
     public static void refresh(Context c) { LinkRuntime.get(c).edit(LinkProtocol::refresh); }
+
+    /** Queue a watch pull for this binding and return its outbox sequence, or zero if unavailable. */
+    public static long requestSnapshot(Context c, String expectedPair) {
+        long[] seq = {0};
+        LinkRuntime.get(c).edit(p -> seq[0] = p.requestSnapshot(expectedPair));
+        return seq[0];
+    }
+
+    /** Publish the phone snapshot for the pull currently being delivered. */
+    public static boolean sendSnapshotForPull(Context c, String expectedPair, String deliveryId,
+                                              JSONObject snapshot) {
+        boolean[] sent = {false};
+        LinkRuntime.get(c).edit(p -> sent[0] = p.enqueueSnapshotForPull(expectedPair, deliveryId, snapshot));
+        return sent[0];
+    }
 
     public static void send(Context c, String type, JSONObject payload) {
         LinkRuntime.get(c).edit(p -> p.enqueue(type, payload));

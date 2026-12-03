@@ -8,6 +8,7 @@ import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.Iterator;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -23,13 +24,15 @@ final class LinkProtocol {
 
     static final long TTL = 5 * 60_000L;
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final String PEER_REACHABILITY = "peerReachability";
+    private static final String OFFLINE = "offline";
+    private static final String REMOTE = "remote";
+    private static final String NEARBY = "nearby";
     final LinkStore db;
     final boolean watch;
     final String deviceName;
     boolean changed;
     boolean advance;
-    private String reachablePair = "";
-    private boolean peerKnownOffline;
 
     LinkProtocol(LinkStore db, boolean watch, String deviceName) {
         this.db = db;
@@ -135,8 +138,6 @@ final class LinkProtocol {
 
     private void activate(JSONObject pending) {
         db.resetStream();
-        reachablePair = "";
-        peerKnownOffline = false;
         pending.remove("replaces");
         db.set("active", pending);
         db.set("pending", null);
@@ -146,8 +147,6 @@ final class LinkProtocol {
 
     private void confirm() {
         if (db.number("confirmed") != 0) return;
-        reachablePair = record("active").optString("id");
-        peerKnownOffline = false;
         db.set("confirmed", 1);
         db.set("ready", 1);
         mark();
@@ -158,11 +157,15 @@ final class LinkProtocol {
         advance = true;
     }
 
-    void reachability(boolean reachable) {
-        String id = reachable ? record("active").optString("id") : "";
-        if (!id.isEmpty() && !id.equals(reachablePair)) refresh();
-        reachablePair = id;
-        peerKnownOffline = !reachable;
+    void reachability(boolean reachable, boolean nearby) {
+        if (!record("active").has("id")) return;
+        String current = reachable ? (nearby ? NEARBY : REMOTE) : OFFLINE;
+        String previous = db.get(PEER_REACHABILITY);
+        if (current.equals(previous)) return;
+        db.set(PEER_REACHABILITY, current);
+        if (watch && reachable && (OFFLINE.equals(previous) || (nearby && REMOTE.equals(previous)))) {
+            refresh();
+        }
         advance = true;
     }
 
@@ -206,9 +209,49 @@ final class LinkProtocol {
         persist(type, payload);
     }
 
-    private void persist(String type, JSONObject payload) {
-        db.enqueue(type, payload.toString().getBytes(StandardCharsets.UTF_8));
+    long requestSnapshot(String expectedPair) {
+        if (!watch || !confirmedPair(expectedPair) || db.number("drain") != 0
+                || OFFLINE.equals(db.get(PEER_REACHABILITY))) return 0;
+        return persist("pull", new JSONObject());
+    }
+
+    private boolean confirmedPair(String expectedPair) {
+        return expectedPair != null && !expectedPair.isEmpty() && db.number("confirmed") != 0
+                && expectedPair.equals(record("active").optString("id"));
+    }
+
+    boolean enqueueSnapshotForPull(String expectedPair, String deliveryId, JSONObject snapshot) {
+        if (watch || !confirmedPair(expectedPair) || !"pull".equals(db.get("incomingType"))) return false;
+        long seq = db.number("received") + 1;
+        if (!(expectedPair + "/" + seq).equals(deliveryId)) return false;
+        // Carry this through later publishes, including replacements of the unsent outbox row.
+        db.set(CompanionLink.SNAPSHOT_PULL_SEQUENCE, seq);
+        enqueue("snapshot", snapshot);
+        return true;
+    }
+
+    private long persist(String type, JSONObject payload) {
+        if ("snapshot".equals(type)) payload = snapshotWithPullSequence(payload);
+        long seq = db.enqueue(type, payload.toString().getBytes(StandardCharsets.UTF_8));
         mark();
+        return seq;
+    }
+
+    private JSONObject snapshotWithPullSequence(JSONObject payload) {
+        String key = CompanionLink.SNAPSHOT_PULL_SEQUENCE;
+        long seq = db.number(key);
+        if (seq == 0 && !payload.has(key)) return payload;
+        JSONObject snapshot = new JSONObject();
+        try {
+            for (Iterator<String> names = payload.keys(); names.hasNext();) {
+                String name = names.next();
+                if (!key.equals(name)) snapshot.put(name, payload.get(name));
+            }
+            if (seq > 0) snapshot.put(key, seq);
+        } catch (JSONException e) {
+            throw new IllegalArgumentException("Invalid snapshot", e);
+        }
+        return snapshot;
     }
 
     boolean hasWork() {
@@ -224,7 +267,7 @@ final class LinkProtocol {
 
     boolean deferInProcessRetryWhenOffline() {
         // A watch outbox contains only actions and pulls. Reconnect and the persisted job both retry it.
-        return watch && peerKnownOffline && db.queued() != 0 && !hasControlWork();
+        return watch && db.queued() != 0 && !hasControlWork() && OFFLINE.equals(db.get(PEER_REACHABILITY));
     }
 
     void tick(Wire wire, long now) {

@@ -151,6 +151,39 @@ final class WatchAlarms {
         return PendingIntent.getBroadcast(c, 0, intent, IMMUTABLE);
     }
 
+    private static String notificationTag(String pair, DoseBook.Group group, DoseBook.Phase phase) {
+        return pair + "|" + group.stamp + "|" + phase.name();
+    }
+
+    private static String occurrence(String tag, DoseBook.Dose dose) {
+        return tag + "|" + dose.id + "/" + dose.trigger;
+    }
+
+    private static boolean timely(DoseBook.Dose dose, long now, long trigger) {
+        return dose.trigger == trigger || now - dose.trigger <= RECENT;
+    }
+
+    static long unalertedTrigger(Context c, String pair, DoseBook book, long now, long trigger, boolean catchUp) {
+        SharedPreferences shown = c.getSharedPreferences("watch_notifications", Context.MODE_PRIVATE);
+        Set<String> alerted = shown.getStringSet(ALERTED, Collections.emptySet());
+        for (DoseBook.Group group : book.groups.values()) {
+            for (DoseBook.Dose dose : group.doses) {
+                if (dose.phase != DoseBook.Phase.DUE && dose.phase != DoseBook.Phase.REVIEW_DUE) continue;
+                String tag = notificationTag(pair, group, dose.phase);
+                if ((timely(dose, now, trigger) || (catchUp && !shown.contains(tag)))
+                        && !alerted.contains(occurrence(tag, dose))) {
+                    return dose.trigger;
+                }
+            }
+        }
+        return 0;
+    }
+
+    static boolean canPresent(Context c) {
+        return c.getSystemService(NotificationManager.class).areNotificationsEnabled()
+                && channel(c).getImportance() != NotificationManager.IMPORTANCE_NONE;
+    }
+
     static void display(Context c, String pair, DoseBook book, long now, long trigger) {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         SharedPreferences shown = c.getSharedPreferences("watch_notifications", Context.MODE_PRIVATE);
@@ -162,7 +195,7 @@ final class WatchAlarms {
         if (nm.areNotificationsEnabled() && channel.getImportance() != NotificationManager.IMPORTANCE_NONE) {
             for (DoseBook.Group group : book.groups.values()) {
                 for (DoseBook.Phase phase : new DoseBook.Phase[]{DoseBook.Phase.DUE, DoseBook.Phase.REVIEW_DUE}) {
-                    String tag = pair + "|" + group.stamp + "|" + phase.name();
+                    String tag = notificationTag(pair, group, phase);
                     StringBuilder body = new StringBuilder();
                     StringBuilder membership = new StringBuilder();
                     boolean newAlarm = false;
@@ -171,9 +204,9 @@ final class WatchAlarms {
                         if (body.length() > 0) body.append("\n");
                         body.append(dose.label());
                         membership.append(dose.id).append('/').append(dose.trigger).append(',');
-                        String occurrence = tag + "|" + dose.id + "/" + dose.trigger;
+                        String occurrence = occurrence(tag, dose);
                         if (previouslyAlerted.contains(occurrence)) alerted.add(occurrence);
-                        else if (dose.trigger == trigger || now - dose.trigger <= RECENT) {
+                        else if (timely(dose, now, trigger)) {
                             alerted.add(occurrence);
                             newAlarm = true;
                         }

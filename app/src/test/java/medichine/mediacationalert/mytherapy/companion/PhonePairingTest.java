@@ -44,6 +44,7 @@ import java.util.concurrent.TimeUnit;
 import medichine.mediacationalert.mytherapy.R;
 import medichine.mediacationalert.mytherapy.activity.MainActivity;
 import medichine.mediacationalert.mytherapy.activity.WatchPairingActivity;
+import medichine.mediacationalert.mytherapy.utils.PhoneCompanionData;
 import medichine.mediacationalert.mytherapy.utils.Reminder;
 import medichine.mediacationalert.mytherapy.utils.ReminderDatabase;
 import medichine.mediacationalert.mytherapy.utils.ReminderSchedule;
@@ -87,11 +88,14 @@ public class PhonePairingTest {
         try (LinkStore store = new LinkStore(app, "companion-v1.db")) {
             deliver(service, "another-watch", pull);
             assertEquals(0, store.number("received"));
+            assertEquals(0, store.number(CompanionLink.SNAPSHOT_PULL_SEQUENCE));
             deliver(service, "watch-7", pull);
             assertEquals(1, store.number("received"));
+            PhoneCompanionData.publish(app);
             try (Cursor c = store.read("SELECT body FROM outbox WHERE type='snapshot' ORDER BY seq DESC LIMIT 1")) {
                 assertTrue(c.moveToFirst());
                 JSONObject snapshot = new JSONObject(new String(c.getBlob(0), StandardCharsets.UTF_8));
+                assertEquals(1, snapshot.getLong(CompanionLink.SNAPSHOT_PULL_SEQUENCE));
                 JSONArray plans = snapshot.getJSONArray("plans");
                 assertEquals(1, plans.length());
                 assertEquals("Bound plan", plans.getJSONObject(0).getString("title"));

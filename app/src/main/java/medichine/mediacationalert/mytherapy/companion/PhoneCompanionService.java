@@ -9,7 +9,7 @@ public class PhoneCompanionService extends CompanionService {
     protected void onPayload(String type, JSONObject payload) throws Exception {
         switch (type) {
             case "pull":
-                PhoneCompanionData.publish(this);
+                PhoneCompanionData.publishForPull(this, deliveryId());
                 return;
             case "action":
                 PhoneCompanionData.apply(this, payload);

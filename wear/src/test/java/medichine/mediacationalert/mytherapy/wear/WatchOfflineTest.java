@@ -44,6 +44,9 @@ import java.util.HashSet;
 import java.util.TimeZone;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import medichine.mediacationalert.mytherapy.companion.CompanionLink;
 
 import static org.junit.Assert.*;
 import static org.robolectric.Shadows.shadowOf;
@@ -324,6 +327,108 @@ public class WatchOfflineTest {
     private void finishReminder() throws Exception {
         shadowOf(Looper.getMainLooper()).idle();
         WatchRuntime.REMINDERS.submit(() -> {}).get(10, TimeUnit.SECONDS);
+        WatchRuntime.PULLS.submit(() -> {}).get(10, TimeUnit.SECONDS);
+        WatchRuntime.REMINDERS.submit(() -> {}).get(10, TimeUnit.SECONDS);
+    }
+
+    @Test @Config(sdk = 31, shadows = WatchLinkServiceTest.Link.class,
+            instrumentedPackages = {"medichine.mediacationalert.mytherapy.companion", "medichine.mediacationalert.mytherapy.wear"})
+    public void scheduledDoseWaitsForTheRequestedSnapshotAndUsesItsNewTime() throws Exception {
+        ShadowAlarmManager.setCanScheduleExactAlarms(true);
+        WatchLinkServiceTest.Link.pullSequence = 7;
+        try {
+            SystemClock.setCurrentTimeMillis(eight - DoseBook.MINUTE);
+            JSONObject old = onePlan("2/12/2026", "8:00");
+            WatchRuntime.snapshot(app, old);
+            SystemClock.setCurrentTimeMillis(eight);
+            AtomicInteger finished = new AtomicInteger();
+            WatchRuntime.alarm(app, eight, finished::incrementAndGet);
+            finishReminder();
+            WatchRuntime.snapshot(app, old.put(CompanionLink.SNAPSHOT_PULL_SEQUENCE, 6));
+            WatchRuntime.reconcile(app);
+            NotificationManager notifications = app.getSystemService(NotificationManager.class);
+            assertEquals(0, finished.get());
+            assertEquals(0, notifications.getActiveNotifications().length);
+
+            WatchRuntime.snapshot(app, onePlan("2/12/2026", "8:30")
+                    .put(CompanionLink.SNAPSHOT_PULL_SEQUENCE, 7));
+            assertEquals(eight + 30 * DoseBook.MINUTE,
+                    app.getSystemService(AlarmManager.class).getNextAlarmClock().getTriggerTime());
+            assertEquals(1, finished.get());
+            assertEquals(0, notifications.getActiveNotifications().length);
+        } finally {
+            WatchLinkServiceTest.Link.pullSequence = 0;
+            WatchRuntime.clear(app);
+        }
+    }
+
+    @Test @Config(sdk = 31, shadows = WatchLinkServiceTest.Link.class,
+            instrumentedPackages = {"medichine.mediacationalert.mytherapy.companion", "medichine.mediacationalert.mytherapy.wear"})
+    public void blockedPhoneRequestCannotDelayLocalAlarmPastTheDeadline() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1), unblock = new CountDownLatch(1);
+        WatchLinkServiceTest.Link.beforePull = () -> {
+            entered.countDown();
+            try { unblock.await(10, TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        };
+        WatchLinkServiceTest.Link.pullSequence = 8;
+        try {
+            SystemClock.setCurrentTimeMillis(eight - DoseBook.MINUTE);
+            JSONObject plan = onePlan("2/12/2026", "8:00");
+            WatchRuntime.snapshot(app, plan);
+            SystemClock.setCurrentTimeMillis(eight);
+            AtomicInteger finished = new AtomicInteger();
+            WatchRuntime.alarm(app, eight, finished::incrementAndGet);
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            NotificationManager notifications = app.getSystemService(NotificationManager.class);
+            assertEquals(0, notifications.getActiveNotifications().length);
+
+            shadowOf(Looper.getMainLooper()).idleFor(WatchRuntime.REFRESH_WAIT_MILLIS, TimeUnit.MILLISECONDS);
+            WatchRuntime.REMINDERS.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            assertEquals(1, finished.get());
+            assertAlarm(notifications, "8:00");
+
+            unblock.countDown();
+            finishReminder();
+            WatchRuntime.snapshot(app, plan.put(CompanionLink.SNAPSHOT_PULL_SEQUENCE, 8));
+            assertEquals(1, notifications.getActiveNotifications().length);
+            assertNull(shadowOf((Application) app).getNextStartedService());
+        } finally {
+            unblock.countDown();
+            WatchLinkServiceTest.Link.beforePull = null;
+            WatchLinkServiceTest.Link.pullSequence = 0;
+            WatchRuntime.clear(app);
+        }
+    }
+
+    @Test @Config(sdk = 31, shadows = WatchLinkServiceTest.Link.class,
+            instrumentedPackages = {"medichine.mediacationalert.mytherapy.companion", "medichine.mediacationalert.mytherapy.wear"})
+    public void reconnectMergesWithAnAlarmAndRoutineReconcileDoesNotPullFutureDoses() throws Exception {
+        WatchLinkServiceTest.Link.pulls = 0;
+        WatchLinkServiceTest.Link.pullSequence = 9;
+        try {
+            SystemClock.setCurrentTimeMillis(eight - 1_000);
+            JSONObject plan = onePlan("2/12/2026", "8:00");
+            WatchRuntime.snapshot(app, plan);
+            WatchRuntime.reconcile(app);
+            finishReminder();
+            assertEquals(0, WatchLinkServiceTest.Link.pulls);
+
+            WatchRuntime.refresh(app, "paired");
+            finishReminder();
+            SystemClock.setCurrentTimeMillis(eight);
+            WatchRuntime.alarm(app, eight, () -> {});
+            finishReminder();
+            NotificationManager notifications = app.getSystemService(NotificationManager.class);
+            assertEquals(1, WatchLinkServiceTest.Link.pulls);
+            assertEquals(0, notifications.getActiveNotifications().length);
+
+            WatchRuntime.snapshot(app, plan.put(CompanionLink.SNAPSHOT_PULL_SEQUENCE, 9));
+            assertAlarm(notifications, "8:00");
+        } finally {
+            WatchLinkServiceTest.Link.pullSequence = 0;
+            WatchRuntime.clear(app);
+        }
     }
 
     private void assertAlarm(NotificationManager notifications, String time) {

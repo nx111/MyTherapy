@@ -13,8 +13,7 @@ public final class WatchLinkService extends CompanionService {
         WatchRuntime.snapshot(this, payload);
     }
     @Override protected void onLinkReady() {
-        CompanionLink.sendIfPaired(this, CompanionLink.pairId(this), "pull", new JSONObject());
-        WatchRuntime.wake(this);
+        WatchRuntime.refresh(this, CompanionLink.pairId(this));
     }
     @Override protected void onUnbound() { WatchRuntime.clear(this); }
 
@@ -25,6 +24,7 @@ public final class WatchLinkService extends CompanionService {
             JSONArray entries;
             synchronized (WatchStore.class) {
                 entries = store.beginDrain(pair);
+                WatchRuntime.cancelRefresh();
                 WatchAlarms.clear(this);
             }
             for (int i = 0; i < entries.length(); i++) {

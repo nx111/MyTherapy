@@ -48,6 +48,15 @@ public final class PhoneCompanionData {
     }
 
     public static void publish(Context context) {
+        publish(context, null);
+    }
+
+    public static void publishForPull(Context context, String deliveryId) {
+        if (deliveryId == null) throw new IllegalArgumentException("Missing pull delivery ID");
+        publish(context, deliveryId);
+    }
+
+    private static void publish(Context context, String deliveryId) {
         synchronized (publishLock) {
             scheduled.set(false);
             String pair = CompanionLink.pairId(context);
@@ -55,7 +64,11 @@ public final class PhoneCompanionData {
             int account = CompanionLink.accountId(context);
             try (ReminderDatabase rb = new ReminderDatabase(context, account)) {
                 JSONObject snapshot = snapshot(rb, Calendar.getInstance());
-                CompanionLink.sendIfPaired(context, pair, "snapshot", snapshot);
+                if (deliveryId == null) {
+                    CompanionLink.sendIfPaired(context, pair, "snapshot", snapshot);
+                } else if (!CompanionLink.sendSnapshotForPull(context, pair, deliveryId, snapshot)) {
+                    throw new IllegalStateException("Pull delivery does not match the active binding");
+                }
             } catch (JSONException e) {
                 throw new IllegalStateException("Invalid medication snapshot", e);
             }

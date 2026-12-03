@@ -94,12 +94,15 @@ final class LinkRuntime {
         if (!remoteCapability().equals(info.getName())) return;
         capabilityVersion++;
         edit(p -> {
-            JSONObject active = p.record("active");
-            boolean reachable = false;
+            String peer = p.record("active").optString("node");
+            if (peer.isEmpty()) return;
             for (Node node : info.getNodes()) {
-                if (node.getId().equals(active.optString("node"))) reachable = true;
+                if (node.getId().equals(peer)) {
+                    p.reachability(true, node.isNearby());
+                    return;
+                }
             }
-            p.reachability(reachable);
+            p.reachability(false, false);
         });
     }
 

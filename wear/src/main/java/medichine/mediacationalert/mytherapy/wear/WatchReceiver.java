@@ -20,23 +20,25 @@ public final class WatchReceiver extends BroadcastReceiver {
         }
         long trigger = intent.getLongExtra(WatchAlarms.EXTRA_TRIGGER, 0);
         PendingResult pending = goAsync();
+        if (trigger != 0) {
+            WatchRuntime.REMINDERS.execute(() -> WatchRuntime.alarm(app, trigger, pending::finish));
+            return;
+        }
         long at = System.currentTimeMillis();
-        // Alarm delivery must complete during the system's wake and foreground-service exemption.
-        (trigger == 0 ? WatchRuntime.WORK : WatchRuntime.REMINDERS).execute(() -> {
+        WatchRuntime.WORK.execute(() -> {
             try {
                 if (ACTION.equals(action)) {
                     WatchRuntime.click(app, intent.getStringExtra("pair"), intent.getStringExtra("stamp"),
                             intent.getStringExtra("verb"), intent.getIntExtra("minutes", 0),
                             intent.getIntArrayExtra("ids"), at);
-                } else if (trigger == 0 && !CompanionLink.ACTION_CHANGED.equals(action)) {
+                } else if (!CompanionLink.ACTION_CHANGED.equals(action)) {
                     // A housekeeping timer or a system event may have removed or retimed the alarms.
                     WatchAlarms.forgetSchedule();
                 }
                 if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
                     WatchAlarms.forgetDisplayed(app);
-                    CompanionLink.refresh(app);
                 }
-                WatchRuntime.reconcile(app, trigger);
+                WatchRuntime.reconcile(app);
             } catch (Exception e) {
                 Log.e("WatchAlarm", "Could not reconcile reminders", e);
             } finally { pending.finish(); }

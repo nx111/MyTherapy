@@ -108,7 +108,7 @@ public class LinkProtocolTest {
         void ready() {
             if (link.db.number("ready") == 0) return;
             readyCalls++;
-            if (isWatch) link.enqueue("pull", EMPTY);
+            if (isWatch) link.requestSnapshot(link.record("active").optString("id"));
             link.db.set("ready", null);
         }
 
@@ -279,17 +279,17 @@ public class LinkProtocolTest {
         assertEquals(Arrays.asList("pull"), phone.applied);
 
         // Offline with the first send lost, then process death on both ends.
-        watch.link.reachability(false);
+        watch.link.reachability(false, false);
         watch.link.enqueue("action", LinkProtocol.object("at", 10));
         assertTrue(watch.link.deferInProcessRetryWhenOffline());
         watch.tick();
         watch.packet("data"); // A direct tick, including the JobService tick, still retries.
         watch.restart();
         phone.restart();
-        watch.link.reachability(true);
+        watch.link.reachability(true, false);
         assertFalse(watch.link.deferInProcessRetryWhenOffline());
         watch.ready();
-        watch.link.reachability(true);
+        watch.link.reachability(true, false);
         watch.ready();
         watch.link.enqueue("pull", EMPTY);
         assertEquals(2, watch.link.db.queued()); // action then one unsent pull
@@ -309,6 +309,60 @@ public class LinkProtocolTest {
         assertEquals(0, watch.link.db.queued());
     }
 
+    @Test public void reconnectAndNearbyUpgradeOnlyWakeTheWatchOnce() throws Exception {
+        pair();
+        watch.ready();
+        phone.ready();
+        for (Side side : Arrays.asList(watch, phone)) {
+            side.link.reachability(true, false); // First observation.
+            side.ready();
+            assertEquals(1, side.readyCalls);
+            side.restart();
+            side.link.reachability(true, false); // Duplicate after process restart.
+            side.ready();
+            assertEquals(1, side.readyCalls);
+            side.link.reachability(true, true);
+            side.ready();
+            side.link.reachability(true, true);
+            side.ready();
+            assertEquals(side.isWatch ? 2 : 1, side.readyCalls);
+            side.link.reachability(true, false);
+            side.ready();
+            side.link.reachability(false, false);
+            side.ready();
+            assertEquals(side.isWatch ? 2 : 1, side.readyCalls);
+            side.link.reachability(true, false);
+            side.ready();
+            assertEquals(side.isWatch ? 3 : 1, side.readyCalls);
+        }
+    }
+
+    @Test public void snapshotRequestsReturnTheActualOutboxSequence() throws Exception {
+        assertEquals(0, watch.link.requestSnapshot("unpaired"));
+        String id = pair();
+        assertEquals(0, phone.link.requestSnapshot(id));
+        assertEquals(0, watch.link.requestSnapshot("different-pair"));
+
+        watch.link.enqueue("action", EMPTY);
+        watch.transfer(phone);
+        assertEquals(2, watch.link.requestSnapshot(id));
+        assertEquals(2, watch.link.requestSnapshot(id));
+        assertEquals(1, watch.link.db.queued());
+        watch.tick();
+        JSONObject first = watch.packet("data");
+        assertEquals(2, first.getLong("seq"));
+        assertEquals("e30=", first.getString("body")); // UTF-8 "{}".
+        assertEquals(3, watch.link.requestSnapshot(id)); // The started row cannot be coalesced.
+        assertEquals(3, watch.link.requestSnapshot(id));
+        watch.link.reachability(false, false);
+        watch.restart();
+        assertEquals(0, watch.link.requestSnapshot(id));
+        watch.link.reachability(true, false);
+        watch.link.drain();
+        assertEquals(0, watch.link.requestSnapshot(id));
+        assertEquals(2, watch.link.db.queued());
+    }
+
     @Test public void handshakeRetriesUntilBothSidesConfirm() throws Exception {
         String id = offer();
         watch.link.accept(id);
@@ -324,6 +378,7 @@ public class LinkProtocolTest {
         phone.receive("watch", watch.packet("bound"));
         phone.packet("online");
         assertEquals(0, watch.link.db.number("ready"));
+        assertEquals(0, watch.link.requestSnapshot(id));
         watch.tick();
         phone.receive("watch", watch.packet("bound"));
         watch.receive("phone", phone.packet("online"));
@@ -508,7 +563,7 @@ public class LinkProtocolTest {
         pair();
         phone.ready();
         watch.ready();
-        watch.link.reachability(false);
+        watch.link.reachability(false, false);
         watch.link.enqueue("action", EMPTY);
         assertTrue(watch.link.deferInProcessRetryWhenOffline());
 
@@ -518,7 +573,7 @@ public class LinkProtocolTest {
         watch.link.db.set("drain", 1);
         assertFalse(watch.link.deferInProcessRetryWhenOffline());
 
-        phone.link.reachability(false);
+        phone.link.reachability(false, false);
         phone.link.enqueue("snapshot", LinkProtocol.object("version", 1));
         assertFalse(phone.link.deferInProcessRetryWhenOffline());
     }

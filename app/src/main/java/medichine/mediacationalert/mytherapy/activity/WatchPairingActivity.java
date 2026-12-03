@@ -118,7 +118,6 @@ public class WatchPairingActivity extends AppCompatActivity {
         }
         Wearable.getCapabilityClient(this).addListener(discovery, CompanionLink.WATCH_CAPABILITY);
         search();
-        CompanionLink.refresh(this);
     }
 
     @Override protected void onStop() {

@@ -42,7 +42,9 @@ public class WatchLinkServiceTest {
     @Implements(value = CompanionLink.class, isInAndroidSdk = false)
     public static class Link {
         static String outboundPair, outboundType;
-        static int count, drainAttempts, failAt;
+        static int count, drainAttempts, failAt, pulls;
+        static long pullSequence;
+        static Runnable beforePull;
         @Implementation public static String pairId(Context c) { return "paired"; }
         @Implementation public static String pendingCode(Context c) { return ""; }
         @Implementation public static String pendingId(Context c) { return ""; }
@@ -57,6 +59,13 @@ public class WatchLinkServiceTest {
             outboundType = type;
             count++;
             return true;
+        }
+        @Implementation public static long requestSnapshot(Context c, String pair) {
+            outboundPair = pair;
+            outboundType = "pull";
+            pulls++;
+            if (beforePull != null) beforePull.run();
+            return pullSequence;
         }
         @Implementation public static boolean sendBeforeUnpair(Context c, String pair, JSONObject payload) {
             assertEquals("paired", pair);
@@ -120,6 +129,7 @@ public class WatchLinkServiceTest {
                 .put("repeatType", "Day").put("active", "true");
         JSONObject snapshot = new JSONObject().put("plans", new JSONArray().put(plan)).put("states", new JSONArray());
         service.onPayload("snapshot", snapshot);
+        finishPull();
         Notification n = service.getSystemService(NotificationManager.class).getActiveNotifications()[0].getNotification();
         Intent skip = shadowOf(n.actions[1].actionIntent).getSavedIntent();
         assertEquals(WatchReceiver.class.getName(), skip.getComponent().getClassName());
@@ -149,6 +159,7 @@ public class WatchLinkServiceTest {
         // Deliver the actual broadcast PendingIntent with no activity open.
         store.clear();
         service.onPayload("snapshot", snapshot);
+        finishPull();
         Notification again = service.getSystemService(NotificationManager.class).getActiveNotifications()[0].getNotification();
         again.actions[1].actionIntent.send();
         render();
@@ -162,16 +173,21 @@ public class WatchLinkServiceTest {
     @Test public void bindingRequestsSnapshotBeforeAnActivityIsOpened() throws Exception {
         WatchLinkService service = Robolectric.buildService(WatchLinkService.class).get();
         new WatchStore(service).clear();
-        Link.count = 0;
+        Link.pulls = 0;
         service.onLinkReady();
-        WatchRuntime.WORK.submit(() -> {}).get(10, TimeUnit.SECONDS);
+        finishPull();
         assertEquals("paired", Link.outboundPair);
         assertEquals("pull", Link.outboundType);
-        assertEquals(1, Link.count);
+        assertEquals(1, Link.pulls);
         assertEquals(0, new WatchStore(service).received("paired"));
         service.onPayload("snapshot", new JSONObject("{\"plans\":[],\"states\":[]}"));
         assertTrue(new WatchStore(service).received("paired") > 0);
         service.onUnbound();
         assertEquals(0, new WatchStore(service).received("paired"));
+    }
+
+    private static void finishPull() throws Exception {
+        WatchRuntime.PULLS.submit(() -> {}).get(10, TimeUnit.SECONDS);
+        WatchRuntime.REMINDERS.submit(() -> {}).get(10, TimeUnit.SECONDS);
     }
 }

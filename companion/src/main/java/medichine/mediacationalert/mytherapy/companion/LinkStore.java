@@ -66,20 +66,22 @@ final class LinkStore extends SQLiteOpenHelper {
     void resetStream() {
         sql("DELETE FROM outbox");
         sql("DELETE FROM incoming");
-        sql("DELETE FROM meta WHERE k IN ('sent','received','parts','incomingType','ready','confirmed','drain','prepared','sealed')");
+        sql("DELETE FROM meta WHERE k IN ('sent','received','parts','incomingType','ready','confirmed',"
+                + "'drain','prepared','sealed','peerReachability',?)", CompanionLink.SNAPSHOT_PULL_SEQUENCE);
     }
 
-    void enqueue(String type, byte[] body) {
+    long enqueue(String type, byte[] body) {
         if (body.length == 0 || body.length > MAX_BYTES)
             throw new IllegalArgumentException("Companion payload must fit in 8 MiB of UTF-8");
         long last = number("sent");
         if (("snapshot".equals(type) || "pull".equals(type)) && type.equals(first(
                 "SELECT type FROM outbox WHERE seq=? AND started=0", Long.toString(last)))) {
             sql("UPDATE outbox SET body=? WHERE seq=?", body, last);
-            return;
+            return last;
         }
         sql("INSERT INTO outbox(seq,type,body) VALUES(?,?,?)", last + 1, type, body);
         set("sent", last + 1);
+        return last + 1;
     }
 
     byte[] assemble() {
