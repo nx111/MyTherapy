@@ -559,7 +559,7 @@ public class LinkProtocolTest {
         assertFalse(watch.link.hasWork());
     }
 
-    @Test public void offlineInProcessDeferralOnlyCoversWatchSyncQueue() throws Exception {
+    @Test public void bothOfflineOutboxesDeferRetriesButControlWorkContinues() throws Exception {
         pair();
         phone.ready();
         watch.ready();
@@ -575,6 +575,12 @@ public class LinkProtocolTest {
 
         phone.link.reachability(false, false);
         phone.link.enqueue("snapshot", LinkProtocol.object("version", 1));
+        phone.restart();
+        assertTrue(phone.link.deferInProcessRetryWhenOffline());
+        phone.link.reachability(true, true);
         assertFalse(phone.link.deferInProcessRetryWhenOffline());
+        phone.transfer(watch);
+        assertEquals(1, watch.bodies.get(0).getInt("version"));
+        assertEquals(0, phone.link.db.queued());
     }
 }

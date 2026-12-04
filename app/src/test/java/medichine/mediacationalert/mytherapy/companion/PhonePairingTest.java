@@ -1,10 +1,15 @@
 package medichine.mediacationalert.mytherapy.companion;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
 import android.app.Dialog;
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.database.Cursor;
@@ -38,6 +43,7 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -61,6 +67,38 @@ public class PhonePairingTest {
         assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
         runtime.protocol.db.close();
         ReflectionHelpers.setStaticField(LinkRuntime.class, "instance", null);
+    }
+
+    @Test public void legacyPeriodicRetryBecomesOneBackedOffJobUntilTheQueueDrains() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        try (LinkStore store = new LinkStore(app, "companion-v1.db")) {
+            new LinkProtocol(store, false, "phone").request("watch", "Watch", 1, "Account", System.currentTimeMillis());
+        }
+        JobScheduler jobs = app.getSystemService(JobScheduler.class);
+        jobs.schedule(new JobInfo.Builder(LinkRuntime.JOB, new ComponentName(app, CompanionRetryService.class))
+                .setPeriodic(15 * 60_000L).setPersisted(true).build());
+        PhoneCompanionService service = Robolectric.buildService(PhoneCompanionService.class).create().get();
+        try {
+            LinkRuntime runtime = LinkRuntime.get(app);
+            CompletableFuture<Boolean> pending = new CompletableFuture<>();
+            runtime.job(pending::complete);
+            assertTrue(pending.get(5, TimeUnit.SECONDS));
+            JobInfo retry = jobs.getPendingJob(LinkRuntime.JOB);
+            assertFalse(retry.isPeriodic());
+            assertTrue(retry.isPersisted());
+            assertEquals(15 * 60_000L, retry.getMinLatencyMillis());
+            assertEquals(JobInfo.BACKOFF_POLICY_EXPONENTIAL, retry.getBackoffPolicy());
+
+            String pair = CompanionLink.pendingId(app);
+            CompanionLink.cancelPair(app, pair);
+            deliver(service, "watch", LinkProtocol.object("op", "revoked", "id", pair));
+            assertNull(jobs.getPendingJob(LinkRuntime.JOB));
+            CompletableFuture<Boolean> drained = new CompletableFuture<>();
+            runtime.job(drained::complete);
+            assertFalse(drained.get(5, TimeUnit.SECONDS));
+        } finally {
+            service.onDestroy();
+        }
     }
 
     @Test public void watchPullAfterPairingGetsOnlyTheBoundAccountsPlans() throws Exception {

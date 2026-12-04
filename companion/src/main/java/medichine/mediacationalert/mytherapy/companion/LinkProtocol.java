@@ -266,8 +266,8 @@ final class LinkProtocol {
     }
 
     boolean deferInProcessRetryWhenOffline() {
-        // A watch outbox contains only actions and pulls. Reconnect and the persisted job both retry it.
-        return watch && db.queued() != 0 && !hasControlWork() && OFFLINE.equals(db.get(PEER_REACHABILITY));
+        // Capability changes and the persisted job can retry either device's outbox.
+        return OFFLINE.equals(db.get(PEER_REACHABILITY)) && db.queued() != 0 && !hasControlWork();
     }
 
     void tick(Wire wire, long now) {
@@ -332,7 +332,10 @@ final class LinkProtocol {
                 wire.send(node, object("op","revoked","id",id));
                 return;
             case "revoked":
-                db.sql("UPDATE retired SET notify=0 WHERE id=? AND node=?", id, node);
+                if (!db.first("SELECT id FROM retired WHERE id=? AND node=? AND notify=1", id, node).isEmpty()) {
+                    db.sql("UPDATE retired SET notify=0 WHERE id=? AND node=?", id, node);
+                    advance = true;
+                }
                 return;
             case "offer":
                 if (!watch || active.has("id") || p.has("id") || !db.first(

@@ -12,6 +12,7 @@ import android.database.sqlite.SQLiteDatabase;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.util.Log;
 
 import com.google.android.gms.wearable.MessageClient;
@@ -25,12 +26,16 @@ import org.json.JSONObject;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 final class LinkRuntime {
-    private static final int JOB = 0x4d54434c;
+    static final int JOB = 0x4d54434c;
+    private static final long JOB_RETRY_MILLIS = 15 * 60_000L;
+    private static final long FIRST_RETRY_MILLIS = 3_000L;
     private static LinkRuntime instance;
     static synchronized LinkRuntime get(Context context) {
         if (instance == null) instance = new LinkRuntime(context.getApplicationContext());
@@ -44,7 +49,8 @@ final class LinkRuntime {
     private final Object session = new Object();
     private final ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1);
     private ScheduledFuture<?> tick;
-    private long backoff = 3000;
+    private long backoff = FIRST_RETRY_MILLIS;
+    private long retryUntil;
     private boolean binding;
     private Boolean jobEnabled;
     private long capabilityVersion;
@@ -72,8 +78,12 @@ final class LinkRuntime {
     synchronized int queued() { return protocol.db.queued(); }
 
     private synchronized void restore() {
-        if (protocol.hasWork()) schedule(0);
-        else updateJob(false);
+        if (protocol.hasWork()) {
+            updateJob(true);
+            // Restore an in-flight pairing promptly while its code is still usable.
+            if (protocol.record("pending").has("id")) retryUntil = SystemClock.elapsedRealtime() + LinkProtocol.TTL;
+            schedule(0);
+        } else updateJob(false);
         String id = protocol.record("active").optString("id");
         if (id.isEmpty()) return;
         long version = capabilityVersion;
@@ -137,9 +147,13 @@ final class LinkRuntime {
             db.endTransaction();
         }
         if (protocol.advance) {
-            updateJob(true);
-            backoff = 3000;
-            schedule(0);
+            boolean pending = protocol.hasWork();
+            updateJob(pending);
+            if (pending) {
+                backoff = FIRST_RETRY_MILLIS;
+                retryUntil = SystemClock.elapsedRealtime() + LinkProtocol.TTL;
+                schedule(0);
+            } else cancelTick();
         }
         if (protocol.changed)
             app.sendBroadcast(new Intent(CompanionLink.ACTION_CHANGED).setPackage(app.getPackageName()));
@@ -186,7 +200,12 @@ final class LinkRuntime {
         }, delay, TimeUnit.MILLISECONDS);
     }
 
-    private void pump() {
+    private synchronized void cancelTick() {
+        if (tick != null) tick.cancel(false);
+        tick = null;
+    }
+
+    private boolean pump() {
         try {
             synchronized (session) {
                 transaction(wire -> protocol.tick(wire, System.currentTimeMillis()));
@@ -196,15 +215,26 @@ final class LinkRuntime {
                         || protocol.needsPreparation()) bindCallbacks();
                 boolean pending = protocol.hasWork();
                 updateJob(pending);
-                if (pending && !protocol.deferInProcessRetryWhenOffline()) {
-                    schedule(backoff);
-                    backoff = Math.min(120_000, backoff * 2);
-                }
+                if (pending && (!Boolean.TRUE.equals(jobEnabled) || !protocol.deferInProcessRetryWhenOffline()))
+                    scheduleRetry();
+                return pending;
             }
         } catch (Exception e) {
             Log.w("CompanionLink", "Retry tick failed (" + e.getClass().getSimpleName() + ")");
-            schedule(30_000);
+            synchronized (this) {
+                updateJob(true);
+                scheduleRetry();
+            }
+            return true;
         }
+    }
+
+    // Peer events restart fast retries. A stalled queue eventually belongs to the OS alone.
+    private void scheduleRetry() {
+        long remaining = retryUntil - SystemClock.elapsedRealtime();
+        if (remaining <= 0 && Boolean.TRUE.equals(jobEnabled)) return;
+        schedule(remaining > 0 ? Math.min(backoff, remaining) : backoff);
+        backoff = Math.min(120_000L, backoff * 2);
     }
 
     /** OS fallback for process death/reboot. Keep a single job even for many offline records. */
@@ -213,10 +243,15 @@ final class LinkRuntime {
         JobScheduler scheduler = app.getSystemService(JobScheduler.class);
         try {
             if (!enabled) scheduler.cancel(JOB);
-            else if (scheduler.getPendingJob(JOB) == null) {
-                JobInfo info = new JobInfo.Builder(JOB, new ComponentName(app, CompanionRetryService.class))
-                        .setPeriodic(15 * 60_000).setPersisted(true).build();
-                if (scheduler.schedule(info) != JobScheduler.RESULT_SUCCESS) return;
+            else {
+                JobInfo existing = scheduler.getPendingJob(JOB);
+                if (existing == null || existing.isPeriodic()) {
+                    JobInfo info = new JobInfo.Builder(JOB, new ComponentName(app, CompanionRetryService.class))
+                            .setMinimumLatency(JOB_RETRY_MILLIS)
+                            .setBackoffCriteria(JOB_RETRY_MILLIS, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
+                            .setPersisted(true).build();
+                    if (scheduler.schedule(info) != JobScheduler.RESULT_SUCCESS) return;
+                }
             }
             jobEnabled = enabled;
         } catch (RuntimeException e) {
@@ -224,13 +259,10 @@ final class LinkRuntime {
         }
     }
 
-    void job(Runnable finished) {
-        worker.execute(() -> {
-            try {
-                pump();
-            } finally {
-                finished.run();
-            }
+    Future<?> job(Consumer<Boolean> finished) {
+        return worker.submit(() -> {
+            cancelTick();
+            finished.accept(pump());
         });
     }
 
@@ -292,7 +324,10 @@ final class LinkRuntime {
             if (ready != 0) {
                 if (!draining()) listener.onLinkReady();
                 edit(p -> {
-                    if (p.db.number("ready") == ready) p.db.set("ready", null);
+                    if (p.db.number("ready") == ready) {
+                        p.db.set("ready", null);
+                        p.advance = true;
+                    }
                 });
             }
         }
