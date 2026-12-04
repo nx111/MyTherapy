@@ -29,7 +29,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.InputType;
@@ -124,7 +123,6 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
     private static final String PREF_NOTIFICATION_SETTINGS_HANDLED = "notification_settings_handled";
     private static final String PREF_NOTIFICATION_CHANNEL_SETTINGS_HANDLED = "notification_channel_settings_handled";
     private static final String PREF_EXACT_ALARM_SETTINGS_HANDLED = "exact_alarm_settings_handled";
-    private static final String PREF_BATTERY_OPTIMIZATION_HANDLED = "battery_optimization_handled";
     private static final String PREF_LAB_EXPORT_ITEM_IDS = "lab_export_item_ids";
     private static final String PREF_LAST_APP_ACTIVE_AT = "last_app_active_at";
     private static final long AUTO_TODAY_RESET_MILLIS = 60L * 60L * 1000L;
@@ -514,20 +512,6 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
             }
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                && (force || !prefs.getBoolean(PREF_BATTERY_OPTIMIZATION_HANDLED, false))) {
-            PowerManager powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            if (powerManager != null && !powerManager.isIgnoringBatteryOptimizations(getPackageName())) {
-                Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-                        .setData(Uri.parse("package:" + getPackageName()));
-                showReminderSettingsDialog(
-                        R.string.reminder_settings_title,
-                        R.string.battery_optimization_message,
-                        PREF_BATTERY_OPTIMIZATION_HANDLED,
-                        intent);
-                return true;
-            }
-        }
         return false;
     }
 
@@ -548,10 +532,6 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
             if (alarmManager != null && !alarmManager.canScheduleExactAlarms()) {
                 return false;
             }
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            PowerManager powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            return powerManager == null || powerManager.isIgnoringBatteryOptimizations(getPackageName());
         }
         return true;
     }

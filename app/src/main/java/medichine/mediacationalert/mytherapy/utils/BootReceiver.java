@@ -6,8 +6,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 
-import medichine.mediacationalert.mytherapy.activity.MainActivity;
-
 public class BootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -28,20 +26,15 @@ public class BootReceiver extends BroadcastReceiver {
             }
         }
 
-        ReminderDatabase rb = new ReminderDatabase(context);
         AlarmReceiver alarmReceiver = new AlarmReceiver();
-        for (Reminder reminder : rb.getAllReminders()) {
-            if ("true".equals(reminder.getActive())) {
-                alarmReceiver.scheduleReminderAfter(context, reminder, System.currentTimeMillis());
+        try (ReminderDatabase rb = new ReminderDatabase(context)) {
+            for (Reminder reminder : rb.getAllReminders()) {
+                if ("true".equals(reminder.getActive())) {
+                    alarmReceiver.scheduleReminderAfter(context, reminder, System.currentTimeMillis());
+                }
             }
         }
         alarmReceiver.showDueReminderIfNeeded(context);
         alarmReceiver.reschedulePendingConfirmations(context);
-
-        if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
-            Intent launchIntent = new Intent(context, MainActivity.class);
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            context.startActivity(launchIntent);
-        }
     }
 }

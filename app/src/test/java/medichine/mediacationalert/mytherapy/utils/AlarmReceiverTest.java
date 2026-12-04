@@ -4,12 +4,16 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.robolectric.Shadows.shadowOf;
 
 import android.app.AlarmManager;
+import android.app.Application;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.os.Looper;
+import android.os.SystemClock;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -98,6 +102,39 @@ public class AlarmReceiverTest {
         ShadowAlarmManager.ScheduledAlarm alarm = onlyAlarm();
         assertNotNull(alarm.getAlarmClockInfo());
         assertReminderPayload(alarm, reminder);
+    }
+
+    @Test
+    @Config(instrumentedPackages = "medichine.mediacationalert.mytherapy.utils")
+    public void bootRestoresSnoozedDoseWithoutLaunchingTheApp() {
+        nextDose = Calendar.getInstance();
+        nextDose.set(Calendar.HOUR_OF_DAY, 8);
+        nextDose.set(Calendar.MINUTE, 0);
+        nextDose.set(Calendar.SECOND, 0);
+        nextDose.set(Calendar.MILLISECOND, 0);
+        long dose = nextDose.getTimeInMillis();
+        assertTrue(SystemClock.setCurrentTimeMillis(dose + 60_000));
+        Reminder reminder = restoreReminder();
+        String stamp = ReminderSchedule.format(nextDose);
+        long snoozedUntil = dose + 600_000;
+        try (ReminderDatabase db = new ReminderDatabase(context)) {
+            ReminderOccurrenceState.set(db, reminder.getID(), stamp, ReminderOccurrenceState.SNOOZE, snoozedUntil);
+        }
+        new BootReceiver().onReceive(context, new Intent(Intent.ACTION_BOOT_COMPLETED));
+
+        ShadowAlarmManager.ScheduledAlarm alarm = onlyAlarm();
+        assertEquals(snoozedUntil, alarm.getTriggerAtMs());
+        ShadowPendingIntent operation = Shadow.extract(alarm.operation);
+        assertEquals(stamp, operation.getSavedIntent().getStringExtra(AlarmReceiver.EXTRA_SCHEDULED_AT));
+        assertNull(shadowOf((Application) context).getNextStartedActivity());
+
+        assertTrue(SystemClock.setCurrentTimeMillis(snoozedUntil));
+        alarms.fireAlarm(alarm);
+        shadowOf(Looper.getMainLooper()).idle();
+        Intent ring = shadowOf((Application) context).getNextStartedService();
+        assertNotNull(ring);
+        assertEquals(ReminderRingService.class.getName(), ring.getComponent().getClassName());
+        assertNull(shadowOf((Application) context).getNextStartedActivity());
     }
 
     @Test

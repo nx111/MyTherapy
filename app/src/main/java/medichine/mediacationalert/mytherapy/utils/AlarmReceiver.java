@@ -1059,7 +1059,8 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
 
     private PendingOccurrence nextPendingOccurrence(Context context, Reminder reminder, long afterMillis, boolean includeMissedToday) {
         ReminderDatabase rb = new ReminderDatabase(context);
-        long startMillis = includeMissedToday ? startOfDayMillis(afterMillis) : afterMillis;
+        // A dose earlier today can still have a future snooze when system alarms are restored.
+        long startMillis = startOfDayMillis(afterMillis);
         long endMillis = ReminderSchedule.searchEndMillis(reminder, afterMillis);
         PendingOccurrence next = null;
         long now = System.currentTimeMillis();
@@ -1071,6 +1072,7 @@ public class AlarmReceiver extends WakefulBroadcastReceiver {
             }
             long snoozedUntil = ReminderOccurrenceState.getSnoozedUntil(rb, reminder.getID(), scheduledAt);
             long triggerAtMillis = snoozedUntil > now ? snoozedUntil : occurrence.getTimeInMillis();
+            if (!includeMissedToday && triggerAtMillis < afterMillis) continue;
             if (next == null || triggerAtMillis < next.triggerAtMillis) {
                 next = new PendingOccurrence(scheduledAt, triggerAtMillis);
             }
