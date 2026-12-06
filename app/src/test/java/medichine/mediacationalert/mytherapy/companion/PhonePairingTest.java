@@ -2,6 +2,7 @@ package medichine.mediacationalert.mytherapy.companion;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
@@ -158,6 +159,11 @@ public class PhonePairingTest {
             Dialog settings = ShadowDialog.getLatestDialog();
             CompoundButton simultaneousReminders = (CompoundButton) findText(
                     settings.getWindow().getDecorView(), activity.getString(R.string.simultaneous_reminders));
+            assertEquals(activity.getString(R.string.simultaneous_reminders), simultaneousReminders.getText());
+            assertNotNull(simultaneousReminders.getCompoundDrawablesRelative()[0]);
+            TextView reminderSummary = findText(settings.getWindow().getDecorView(),
+                    activity.getString(R.string.simultaneous_reminders_summary));
+            assertEquals(simultaneousReminders.getCompoundPaddingStart(), reminderSummary.getPaddingStart());
             assertTrue(simultaneousReminders.isChecked());
             assertFalse(simultaneousReminders.isEnabled());
             TextView row = findText(settings.getWindow().getDecorView(), "配对手表");

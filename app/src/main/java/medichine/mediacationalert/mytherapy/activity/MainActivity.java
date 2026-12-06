@@ -700,12 +700,24 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         content.addView(watch);
 
         SimultaneousRemindersSwitch simultaneousReminders = new SimultaneousRemindersSwitch(this);
-        simultaneousReminders.setPaddingRelative(dp(12), dp(10), dp(12), dp(10));
+        simultaneousReminders.setPaddingRelative(dp(12), 0, dp(12), 0);
+        simultaneousReminders.setTextSize(16);
+        simultaneousReminders.setCompoundDrawablesRelative(settingsIcon(R.drawable.baseline_notifications_active_24),
+                null, null, null);
+        simultaneousReminders.setCompoundDrawablePadding(dp(12));
+        simultaneousReminders.setCompoundDrawableTintList(simultaneousReminders.getTextColors());
         simultaneousReminders.setSwitchPadding(dp(12));
-        simultaneousReminders.setMinimumHeight(dp(56));
+        simultaneousReminders.setMinimumHeight(dp(48));
         content.addView(simultaneousReminders, LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         mSimultaneousRemindersSwitch = simultaneousReminders;
+
+        TextView simultaneousSummary = new TextView(this);
+        simultaneousSummary.setText(R.string.simultaneous_reminders_summary);
+        simultaneousSummary.setTextColor(getResources().getColor(R.color.text_secondary));
+        simultaneousSummary.setTextSize(14);
+        simultaneousSummary.setPaddingRelative(simultaneousReminders.getCompoundPaddingStart(), 0, dp(12), dp(10));
+        content.addView(simultaneousSummary);
 
         TextView ringtone = settingsRow(
                 R.drawable.baseline_access_alarm_24,

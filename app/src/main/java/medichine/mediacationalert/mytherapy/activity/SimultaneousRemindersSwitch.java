@@ -13,8 +13,7 @@ final class SimultaneousRemindersSwitch extends SwitchCompat {
     SimultaneousRemindersSwitch(Context context) {
         super(context);
         Prefs prefs = new Prefs(context);
-        setText(context.getString(R.string.simultaneous_reminders) + "\n"
-                + context.getString(R.string.simultaneous_reminders_summary));
+        setText(R.string.simultaneous_reminders);
         setChecked(prefs.getSimultaneousReminders());
         updateBinding();
         setOnCheckedChangeListener((button, checked) -> {
