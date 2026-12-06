@@ -50,11 +50,17 @@ final class WatchAlarms {
 
     static synchronized void forgetSchedule() { armedReminder = -1; }
 
+    static boolean isSystemNext(Context c, long next) {
+        AlarmManager.AlarmClockInfo alarm = c.getSystemService(AlarmManager.class).getNextAlarmClock();
+        return alarm != null && alarm.getTriggerTime() == next && open(c, "", "", false).equals(alarm.getShowIntent());
+    }
+
     static synchronized void schedule(Context c, long next) {
         boolean canUseExact = next != 0 && exact(c);
-        if (next == armedReminder && canUseExact == armedExactly) return;
-        armedReminder = -1;
         AlarmManager alarms = c.getSystemService(AlarmManager.class);
+        // If another alarm hides ours, replacing the same PendingIntent is safe.
+        if (next == armedReminder && canUseExact == armedExactly && (!canUseExact || isSystemNext(c, next))) return;
+        armedReminder = -1;
         PendingIntent reminder = reminderTimer(c, REMINDER, next), fallback = reminderTimer(c, FALLBACK, next);
         if (next == 0) {
             alarms.cancel(reminder);

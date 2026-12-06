@@ -127,7 +127,11 @@ final class WatchRuntime {
                 long now = System.currentTimeMillis();
                 DoseBook book = store.book(pair, now);
                 long due = WatchAlarms.unalertedTrigger(app, pair, book, now, trigger, false);
-                if (due != 0) {
+                PowerManager power = app.getSystemService(PowerManager.class);
+                if (due != 0 && (!power.isInteractive() || power.isDeviceIdleMode())) {
+                    updateAlarms(app, pair, book, now, trigger);
+                    changed(app);
+                } else if (due != 0) {
                     startRefresh(app, pair, trigger, finished);
                     waiting = true;
                 } else if (!refreshing(pair)) updateAlarms(app, pair, book, now, trigger);
@@ -203,6 +207,10 @@ final class WatchRuntime {
     }
 
     static void reconcile(Context c) throws JSONException {
+        reconcile(c, true);
+    }
+
+    private static void reconcile(Context c, boolean includeAlerts) throws JSONException {
         String pair = CompanionLink.pairId(c);
         WatchAlarms.pairing(c, CompanionLink.pendingCode(c));
         WatchStore store = new WatchStore(c);
@@ -222,7 +230,7 @@ final class WatchRuntime {
                 return;
             }
             edits = store.edits(pair);
-            if (!refreshing(pair)) {
+            if (includeAlerts && !refreshing(pair)) {
                 long now = System.currentTimeMillis();
                 reconcileAlerts(c, pair, store.book(pair, edits, now), now);
             }
@@ -261,10 +269,38 @@ final class WatchRuntime {
     }
 
     static void wake(Context c) {
+        restore(c, null, null);
+    }
+
+    static void restore(Context c, String systemAction, Runnable finished) {
         Context app = c.getApplicationContext();
-        WORK.execute(() -> {
-            try { reconcile(app); }
-            catch (Exception e) { Log.e("WatchSync", "Could not restore watch reminders", e); }
+        REMINDERS.execute(() -> {
+            try {
+                synchronized (WatchStore.class) {
+                    if (systemAction != null) WatchAlarms.forgetSchedule();
+                    if (Intent.ACTION_BOOT_COMPLETED.equals(systemAction) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(systemAction)) {
+                        WatchAlarms.forgetDisplayed(app);
+                    }
+                    WatchStore store = new WatchStore(app);
+                    String pair = store.owner();
+                    if (!pair.isEmpty() && !store.closing(pair)) {
+                        long now = System.currentTimeMillis();
+                        JSONArray edits = store.edits(pair);
+                        DoseBook book = store.book(pair, edits, now);
+                        if (systemAction != null) updateAlarms(app, pair, book, now, 0);
+                        else if (refreshing(pair)) WatchAlarms.schedule(app, book.nextWake);
+                        else reconcileAlerts(app, pair, book, now);
+                        if (unsent(edits) > 0) WatchAlarms.retryHandoff(app, true);
+                    }
+                }
+            } catch (Exception e) { Log.e("WatchAlarm", "Could not restore local reminders", e); }
+            finally {
+                WORK.execute(() -> {
+                    try { reconcile(app, false); }
+                    catch (Exception e) { Log.e("WatchSync", "Could not reconcile watch sync", e); }
+                });
+                if (finished != null) finished.run();
+            }
         });
     }
 }

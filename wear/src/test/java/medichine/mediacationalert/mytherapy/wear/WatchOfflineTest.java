@@ -259,6 +259,10 @@ public class WatchOfflineTest {
         WatchAlarms.schedule(app, eight);
         assertEquals(eight, manager.getNextAlarmClock().getTriggerTime());
         assertEquals(2, alarms.getScheduledAlarms().size());
+        manager.cancel(alarms.peekNextScheduledAlarm().operation);
+        assertNull(manager.getNextAlarmClock());
+        WatchAlarms.schedule(app, eight);
+        assertEquals(eight, manager.getNextAlarmClock().getTriggerTime());
         assertTrue(alarms.getScheduledAlarms().stream().anyMatch(a -> a.getAlarmClockInfo() == null
                 && a.getType() == AlarmManager.RTC_WAKEUP && a.isAllowWhileIdle() && a.getTriggerAtMs() > eight));
         WatchAlarms.retryHandoff(app, true);
@@ -328,7 +332,38 @@ public class WatchOfflineTest {
 
     private void finishBroadcast() throws Exception {
         shadowOf(Looper.getMainLooper()).idle();
+        WatchRuntime.REMINDERS.submit(() -> {}).get(10, TimeUnit.SECONDS);
         WatchRuntime.WORK.submit(() -> {}).get(10, TimeUnit.SECONDS);
+    }
+
+    @Test @Config(sdk = 31, shadows = WatchLinkServiceTest.Link.class,
+            instrumentedPackages = {"medichine.mediacationalert.mytherapy.companion", "medichine.mediacationalert.mytherapy.wear"})
+    public void sleepingWatchRestoresAndRingsWithoutPhoneWorker() throws Exception {
+        SystemClock.setCurrentTimeMillis(eight - DoseBook.MINUTE);
+        ShadowAlarmManager.setCanScheduleExactAlarms(true);
+        WatchRuntime.snapshot(app, onePlan("2/12/2026", "8:00,8:05"));
+        AlarmManager manager = app.getSystemService(AlarmManager.class);
+        for (ShadowAlarmManager.ScheduledAlarm alarm : shadowOf(manager).getScheduledAlarms()) manager.cancel(alarm.operation);
+        CountDownLatch release = new CountDownLatch(1);
+        WatchRuntime.WORK.submit(() -> release.await(10, TimeUnit.SECONDS));
+        try {
+            app.sendBroadcast(new Intent(app, WatchReceiver.class).setAction(Intent.ACTION_BOOT_COMPLETED));
+            shadowOf(Looper.getMainLooper()).idle();
+            WatchRuntime.REMINDERS.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            assertEquals(eight, manager.getNextAlarmClock().getTriggerTime());
+            int pulls = WatchLinkServiceTest.Link.pulls;
+            shadowOf(app.getSystemService(PowerManager.class)).setIsInteractive(false);
+            shadowOf(app.getSystemService(PowerManager.class)).setIsDeviceIdleMode(true);
+            SystemClock.setCurrentTimeMillis(eight);
+            shadowOf(manager).fireAlarm(shadowOf(manager).peekNextScheduledAlarm());
+            finishReminder();
+            assertAlarm(app.getSystemService(NotificationManager.class), "8:00");
+            assertEquals(pulls, WatchLinkServiceTest.Link.pulls);
+            assertEquals(eight + 5 * DoseBook.MINUTE, manager.getNextAlarmClock().getTriggerTime());
+        } finally {
+            release.countDown();
+            WatchRuntime.WORK.submit(() -> {}).get(10, TimeUnit.SECONDS);
+        }
     }
 
     private void finishReminder() throws Exception {
