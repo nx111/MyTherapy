@@ -1,6 +1,7 @@
 package medichine.mediacationalert.mytherapy.wear;
 
 import medichine.mediacationalert.mytherapy.utils.Reminder;
+import medichine.mediacationalert.mytherapy.companion.CompanionLink;
 import medichine.mediacationalert.mytherapy.utils.ReminderSchedule;
 
 import org.json.JSONArray;
@@ -101,10 +102,12 @@ final class DoseBook {
 
     final Map<String, Group> groups = new LinkedHashMap<>();
     final long nextWake;
+    final boolean simultaneous;
     final long nextDay;
     final long cleanupAt;
 
     DoseBook(JSONObject snapshot, JSONArray edits, long now, ZoneId zone) throws JSONException {
+        simultaneous = snapshot.optBoolean(CompanionLink.SIMULTANEOUS_REMINDERS, true);
         LocalDate today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate();
         long start = today.atStartOfDay(zone).toInstant().toEpochMilli();
         long end = today.plusDays(7).atStartOfDay(zone).toInstant().toEpochMilli() - 1;

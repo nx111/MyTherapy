@@ -2,6 +2,8 @@
     <string name="watch_pairing">配对手表</string>
     <string name="watch_pairing_bound">配对手表（已绑定 %1$s）</string>
     <string name="watch_settings_summary">绑定手表，同步服药提醒与记录</string>
+    <string name="simultaneous_reminders">同时提醒</string>
+    <string name="simultaneous_reminders_summary">开启时手机和手表同时响铃，关闭时手表只在断开连接时响铃。</string>
     <string name="watch_choose_account">选择用药账号</string>
     <string name="watch_account_label">用药账号 · %1$s</string>
     <string name="watch_choose_device">选择手表</string>

@@ -1,7 +1,11 @@
 package medichine.mediacationalert.mytherapy.companion;
 
 import android.content.Context;
+import com.google.android.gms.wearable.CapabilityClient;
+import com.google.android.gms.wearable.Wearable;
 import org.json.JSONObject;
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 
 /** Installation-local pairing and reliable, directional Wear Data Layer delivery. */
 public final class CompanionLink {
@@ -10,6 +14,20 @@ public final class CompanionLink {
     public static final String WATCH_CAPABILITY = "mytherapy_watch";
     public static final String MESSAGE_PATH = "/mytherapy/v1";
     public static final String SNAPSHOT_PULL_SEQUENCE = "watchPullSeq";
+    public static final String SIMULTANEOUS_REMINDERS = "simultaneousReminders";
+
+    /** Check the bound phone over any reachable Data Layer transport. */
+    public static void checkPhoneReachable(Context c, String pair, Executor executor, Consumer<Boolean> result) {
+        JSONObject peer = active(c);
+        String node = peer.optString("node");
+        if (node.isEmpty() || !pair.equals(peer.optString("id"))) {
+            result.accept(false);
+            return;
+        }
+        Wearable.getCapabilityClient(c).getCapability(PHONE_CAPABILITY, CapabilityClient.FILTER_REACHABLE)
+                .addOnCompleteListener(executor, task -> result.accept(task.isSuccessful() && pair.equals(pairId(c))
+                        && task.getResult().getNodes().stream().anyMatch(n -> node.equals(n.getId()))));
+    }
 
     private CompanionLink() {}
 

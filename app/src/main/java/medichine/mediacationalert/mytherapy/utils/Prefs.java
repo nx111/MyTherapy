@@ -9,6 +9,7 @@ import java.util.Map;
 public class Prefs {
     public static final String PREF_REMINDER_RINGTONE_URI = "reminder_ringtone_uri";
     private static final String PREF_REMINDER_ALARM_VOLUME = "reminder_alarm_volume";
+    private static final String PREF_SIMULTANEOUS_REMINDERS = "simultaneous_reminders";
     private static final String PREFS_NAME = "my_therapy_prefs";
     private static final String[] LEGACY_PREFS_NAMES = new String[]{
             "Medicine Reminder",
@@ -86,6 +87,14 @@ public class Prefs {
 
     public int getReminderAlarmVolume() {
         return getInt(PREF_REMINDER_ALARM_VOLUME, -1);
+    }
+
+    public boolean getSimultaneousReminders() {
+        return getBoolean(PREF_SIMULTANEOUS_REMINDERS, true);
+    }
+
+    void setSimultaneousReminders(boolean enabled) {
+        setBoolean(PREF_SIMULTANEOUS_REMINDERS, enabled);
     }
 
     public void setPremium(int value) {

@@ -197,6 +197,7 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
     private Runnable mAccountLongPressRunnable;
     private boolean mAccountLongPressHandled;
     private boolean mReminderSettingsDialogShowing;
+    private SimultaneousRemindersSwitch mSimultaneousRemindersSwitch;
     private boolean mLabOrderChanged;
     private int mDisplayedPage = -1;
     private int mLabListFirstVisiblePosition = RecyclerView.NO_POSITION;
@@ -698,6 +699,14 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         mWatchPairingRow = watch;
         content.addView(watch);
 
+        SimultaneousRemindersSwitch simultaneousReminders = new SimultaneousRemindersSwitch(this);
+        simultaneousReminders.setPaddingRelative(dp(12), dp(10), dp(12), dp(10));
+        simultaneousReminders.setSwitchPadding(dp(12));
+        simultaneousReminders.setMinimumHeight(dp(56));
+        content.addView(simultaneousReminders, LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        mSimultaneousRemindersSwitch = simultaneousReminders;
+
         TextView ringtone = settingsRow(
                 R.drawable.baseline_access_alarm_24,
                 getString(R.string.reminder_ringtone),
@@ -720,13 +729,17 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         versionParams.topMargin = dp(8);
         content.addView(version, versionParams);
 
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setCustomTitle(settingsTitleView())
-                .setView(content)
+                .setView(scroll)
                 .setNegativeButton(R.string.cancel, null)
                 .create();
         dialog.setOnDismissListener(d -> {
             if (mWatchPairingRow == watch) mWatchPairingRow = null;
+            simultaneousReminders.stopWatching();
+            if (mSimultaneousRemindersSwitch == simultaneousReminders) mSimultaneousRemindersSwitch = null;
         });
         systemSettings.setOnClickListener(v -> {
             dialog.dismiss();
@@ -741,6 +754,7 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
             openRingtonePicker();
         });
         dialog.show();
+        simultaneousReminders.startWatching();
     }
 
     private void updateWatchPairingRow() {
@@ -1763,6 +1777,7 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         super.onResume();
         registerInAppConfirmationReceiver();
         updateWatchPairingRow();
+        if (mSimultaneousRemindersSwitch != null) mSimultaneousRemindersSwitch.startWatching();
         AlarmReceiver.setAppReminderUiActive(true);
         mDismissedFollowUpConfirmationScheduledAt = null;
         boolean forceTodayPage = shouldForceTodayPageOnActivation();
@@ -1805,6 +1820,7 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         rememberLabListPosition();
         AlarmReceiver.setAppReminderUiActive(false);
         unregisterInAppConfirmationReceiver();
+        if (mSimultaneousRemindersSwitch != null) mSimultaneousRemindersSwitch.stopWatching();
         dismissMedicationReminderDialog();
         dismissFollowUpConfirmationDialog();
         super.onPause();
@@ -1819,6 +1835,7 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
             public void onReceive(Context context, Intent intent) {
                 if (CompanionLink.ACTION_CHANGED.equals(intent.getAction())) {
                     updateWatchPairingRow();
+                    if (mSimultaneousRemindersSwitch != null) mSimultaneousRemindersSwitch.bindingChanged();
                 } else if (AlarmReceiver.ACTION_IN_APP_CONFIRMATION.equals(intent.getAction())) {
                     showInAppFollowUpConfirmation(intent.getStringExtra(AlarmReceiver.EXTRA_SCHEDULED_AT));
                 } else if (AlarmReceiver.ACTION_IN_APP_MEDICATION_REMINDER.equals(intent.getAction())) {

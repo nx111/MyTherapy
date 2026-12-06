@@ -100,8 +100,11 @@ final class WatchStore {
         return book(pair, edits(pair), now);
     }
     DoseBook book(String pair, JSONArray edits, long now) throws JSONException {
-        JSONObject snapshot = new JSONObject(owned(pair) ? prefs.getString("snapshot", EMPTY) : EMPTY);
-        return new DoseBook(snapshot, edits, now, ZoneId.systemDefault());
+        return new DoseBook(snapshot(pair), edits, now, ZoneId.systemDefault());
+    }
+
+    JSONObject snapshot(String pair) throws JSONException {
+        return new JSONObject(owned(pair) ? prefs.getString("snapshot", EMPTY) : EMPTY);
     }
 
     void record(String pair, JSONObject action) throws JSONException {

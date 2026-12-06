@@ -96,7 +96,7 @@ public class PhoneCompanionDataTest {
     }
 
     private JSONObject state() throws Exception {
-        return PhoneCompanionData.snapshot(db, day).getJSONArray("states").getJSONObject(0);
+        return PhoneCompanionData.snapshot(context, db, day).getJSONArray("states").getJSONObject(0);
     }
 
     @Test public void simultaneousPhoneAndWatchTakeUseEarliestClickAndChargeOnlyOnce() throws Exception {
@@ -175,7 +175,7 @@ public class PhoneCompanionDataTest {
         db.addStockBatch("A", 100);
         try (ReminderDatabase bound = new ReminderDatabase(context, 1)) {
             PhoneCompanionData.apply(bound, action("take", clicked, foreign, id, foreign, id));
-            JSONObject snapshot = PhoneCompanionData.snapshot(bound, day);
+            JSONObject snapshot = PhoneCompanionData.snapshot(context, bound, day);
             assertEquals(1, snapshot.getJSONArray("plans").length());
             assertEquals(id, snapshot.getJSONArray("plans").getJSONObject(0).getInt("id"));
             assertEquals(1, snapshot.getJSONArray("states").length());
@@ -221,7 +221,7 @@ public class PhoneCompanionDataTest {
         db.importCompleteCsv(new ByteArrayInputStream(archive.getBytes(StandardCharsets.UTF_8)));
         assertFalse(state().getBoolean("skipped"));
         assertEquals(clicked + 600000, state().getLong("snoozedUntil"));
-        assertEquals(1, PhoneCompanionData.snapshot(db, day).getJSONArray("states").length());
+        assertEquals(1, PhoneCompanionData.snapshot(context, db, day).getJSONArray("states").length());
         assertTrue(db.isReminderTaken(id, "1/1/2000 8:00"));
     }
 

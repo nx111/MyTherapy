@@ -16,6 +16,7 @@ import android.database.Cursor;
 import android.os.Looper;
 import android.util.Base64;
 import android.view.View;
+import android.widget.CompoundButton;
 import android.widget.TextView;
 
 import androidx.appcompat.app.AlertDialog;
@@ -151,6 +152,10 @@ public class PhonePairingTest {
             MainActivity activity = page.get();
             ReflectionHelpers.callInstanceMethod(activity, "showAppSettingsDialog");
             Dialog settings = ShadowDialog.getLatestDialog();
+            CompoundButton simultaneousReminders = (CompoundButton) findText(
+                    settings.getWindow().getDecorView(), activity.getString(R.string.simultaneous_reminders));
+            assertTrue(simultaneousReminders.isChecked());
+            assertFalse(simultaneousReminders.isEnabled());
             TextView row = findText(settings.getWindow().getDecorView(), "配对手表");
             String summary = "\n" + activity.getString(R.string.watch_settings_summary);
             assertEquals("配对手表" + summary, row.getText().toString());

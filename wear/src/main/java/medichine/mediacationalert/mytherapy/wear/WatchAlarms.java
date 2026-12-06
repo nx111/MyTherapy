@@ -182,7 +182,7 @@ final class WatchAlarms {
         return 0;
     }
 
-    static void display(Context c, String pair, DoseBook book, long now, long trigger) {
+    static void display(Context c, String pair, DoseBook book, long now, long trigger, boolean allowRinging) {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         SharedPreferences shown = c.getSharedPreferences("watch_notifications", Context.MODE_PRIVATE);
         Map<String, String> active = new HashMap<>();
@@ -212,7 +212,7 @@ final class WatchAlarms {
                 }
                 if (body.length() == 0) continue;
                 due.add(tag);
-                boolean ring = newAlarm && !alarmRequested;
+                boolean ring = allowRinging && newAlarm && !alarmRequested;
                 if (ring) {
                     alarmRequested = true;
                     WatchRingService.start(c, tag);
@@ -232,6 +232,10 @@ final class WatchAlarms {
                         .setOnlyAlertOnce(!newAlarm).setContentIntent(openDose)
                         .setDeleteIntent(dismiss(c, tag));
                 if (ring) note.setFullScreenIntent(openDose, true);
+                if (!allowRinging) {
+                    // Keep actions available without sound or vibration from the notification channel.
+                    note.setGroup("quiet_doses").setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
+                }
                 if (phase == DoseBook.Phase.DUE) {
                     note.addAction(R.drawable.ic_dose, "已服药", operation(c, pair, group, phase, "take"))
                             .addAction(R.drawable.ic_dose, "跳过", operation(c, pair, group, phase, "skip"))

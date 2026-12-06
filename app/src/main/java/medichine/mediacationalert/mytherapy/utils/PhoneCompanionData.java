@@ -29,6 +29,13 @@ public final class PhoneCompanionData {
 
     private PhoneCompanionData() {}
 
+    public static void setSimultaneousReminders(Context context, boolean enabled) {
+        Prefs prefs = new Prefs(context);
+        if (prefs.getSimultaneousReminders() == enabled) return;
+        prefs.setSimultaneousReminders(enabled);
+        changed(context, CompanionLink.accountId(context));
+    }
+
     static void changed(Context context, int account) {
         if (CompanionLink.pairId(context).isEmpty() || account != CompanionLink.accountId(context)
                 || !scheduled.compareAndSet(false, true)) return;
@@ -63,7 +70,7 @@ public final class PhoneCompanionData {
             if (pair.isEmpty()) return;
             int account = CompanionLink.accountId(context);
             try (ReminderDatabase rb = new ReminderDatabase(context, account)) {
-                JSONObject snapshot = snapshot(rb, Calendar.getInstance());
+                JSONObject snapshot = snapshot(context, rb, Calendar.getInstance());
                 if (deliveryId == null) {
                     CompanionLink.sendIfPaired(context, pair, "snapshot", snapshot);
                 } else if (!CompanionLink.sendSnapshotForPull(context, pair, deliveryId, snapshot)) {
@@ -75,7 +82,7 @@ public final class PhoneCompanionData {
         }
     }
 
-    static JSONObject snapshot(ReminderDatabase rb, Calendar today) throws JSONException {
+    static JSONObject snapshot(Context context, ReminderDatabase rb, Calendar today) throws JSONException {
         Calendar first = (Calendar) today.clone();
         first.add(Calendar.DATE, -1);
         Calendar day = (Calendar) first.clone();
@@ -124,7 +131,8 @@ public final class PhoneCompanionData {
         } finally {
             db.endTransaction();
         }
-        return new JSONObject().put("plans", plans).put("states", new JSONArray(states.values()));
+        return new JSONObject().put("plans", plans).put("states", new JSONArray(states.values()))
+                .put(CompanionLink.SIMULTANEOUS_REMINDERS, new Prefs(context).getSimultaneousReminders());
     }
 
     private static JSONObject state(Map<String, JSONObject> states, int id, String schedule) throws JSONException {

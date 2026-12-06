@@ -375,6 +375,52 @@ public class WatchOfflineTest {
 
     @Test @Config(sdk = 31, shadows = WatchLinkServiceTest.Link.class,
             instrumentedPackages = {"medichine.mediacationalert.mytherapy.companion", "medichine.mediacationalert.mytherapy.wear"})
+    public void simultaneousSettingControlsConnectedAlertsAndKeepsTheOfflineAlarm() throws Exception {
+        SystemClock.setCurrentTimeMillis(eight - DoseBook.MINUTE);
+        shadowOf(app.getSystemService(PowerManager.class)).setIsInteractive(false);
+        JSONObject plan = onePlan("2/12/2026", "8:00,8:02,8:04");
+        plan.put(CompanionLink.SIMULTANEOUS_REMINDERS, false);
+        WatchRuntime.snapshot(app, plan);
+        assertFalse(new WatchStore(app).book("paired", eight).simultaneous);
+        NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        try {
+            WatchLinkServiceTest.Link.phoneReachable = true;
+            SystemClock.setCurrentTimeMillis(eight);
+            WatchRuntime.alarm(app, eight, () -> {});
+            finishReminder();
+            Notification quiet = notifications.getActiveNotifications()[0].getNotification();
+            assertNull(quiet.fullScreenIntent);
+            assertEquals(Notification.GROUP_ALERT_SUMMARY, quiet.getGroupAlertBehavior());
+            assertNull(shadowOf((Application) app).getNextStartedService());
+
+            WatchLinkServiceTest.Link.phoneReachable = false;
+            WatchRuntime.reconcile(app);
+            assertNull(shadowOf((Application) app).getNextStartedService());
+            long second = eight + 2 * DoseBook.MINUTE;
+            SystemClock.setCurrentTimeMillis(second);
+            WatchRuntime.alarm(app, second, () -> {});
+            finishReminder();
+            assertAlarm(notifications, "8:02");
+
+            WatchLinkServiceTest.Link.phoneReachable = true;
+            WatchRuntime.snapshot(app, plan.put(CompanionLink.SIMULTANEOUS_REMINDERS, true));
+            shadowOf(app.getSystemService(PowerManager.class)).setIsInteractive(true);
+            WatchLinkServiceTest.Link.pullSequence = 7;
+            long third = eight + 4 * DoseBook.MINUTE;
+            SystemClock.setCurrentTimeMillis(third);
+            WatchRuntime.alarm(app, third, () -> {});
+            finishReminder();
+            WatchRuntime.snapshot(app, plan.put(CompanionLink.SNAPSHOT_PULL_SEQUENCE, 7));
+            assertAlarm(notifications, "8:04");
+        } finally {
+            WatchLinkServiceTest.Link.phoneReachable = null;
+            WatchLinkServiceTest.Link.pullSequence = 0;
+            WatchRuntime.clear(app);
+        }
+    }
+
+    @Test @Config(sdk = 31, shadows = WatchLinkServiceTest.Link.class,
+            instrumentedPackages = {"medichine.mediacationalert.mytherapy.companion", "medichine.mediacationalert.mytherapy.wear"})
     public void scheduledDoseWaitsForTheRequestedSnapshotAndUsesItsNewTime() throws Exception {
         ShadowAlarmManager.setCanScheduleExactAlarms(true);
         WatchLinkServiceTest.Link.pullSequence = 7;
@@ -493,7 +539,7 @@ public class WatchOfflineTest {
                 .getApplicationInfo(app.getPackageName(), PackageManager.GET_META_DATA).metaData
                 .getString("com.google.android.wearable.notificationBridgeMode"));
         long overdue = eight + 3 * DoseBook.MINUTE;
-        WatchAlarms.display(app, "watch", store.book("watch", overdue), overdue, 0);
+        WatchAlarms.display(app, "watch", store.book("watch", overdue), overdue, 0, true);
         NotificationManager manager = app.getSystemService(NotificationManager.class);
         assertEquals(1, manager.getActiveNotifications().length);
         Notification notification = manager.getActiveNotifications()[0].getNotification();
@@ -502,7 +548,7 @@ public class WatchOfflineTest {
         assertTrue(notification.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString().contains("药2"));
         click("take", eight, 0, 1, 2);
         DoseBook restored = new WatchStore(app).book("watch", eight);
-        WatchAlarms.display(app, "watch", restored, eight, 0);
+        WatchAlarms.display(app, "watch", restored, eight, 0, true);
         assertEquals(0, manager.getActiveNotifications().length);
         WatchAlarms.schedule(app, restored.nextWake);
         AlarmManager alarms = app.getSystemService(AlarmManager.class);
@@ -593,7 +639,7 @@ public class WatchOfflineTest {
     }
 
     private Intent requestDosePlayback() throws Exception {
-        WatchAlarms.display(app, "watch", store.book("watch", eight), eight, eight);
+        WatchAlarms.display(app, "watch", store.book("watch", eight), eight, eight, true);
         Intent playback = shadowOf((Application) app).getNextStartedService();
         assertNotNull(playback);
         assertEquals(WatchRingService.class.getName(), playback.getComponent().getClassName());

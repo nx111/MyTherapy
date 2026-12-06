@@ -37,7 +37,9 @@ final class WatchRuntime {
         final PowerManager.WakeLock awake;
         final Runnable timeout;
         final List<Runnable> broadcasts = new ArrayList<>();
-        long trigger, requestedSequence, receivedSequence;
+        long trigger, requestedSequence = -1, receivedSequence;
+        boolean checkingPhone;
+        Boolean phoneReachable;
 
         RefreshWindow(Context app, String pair, long trigger) {
             this.pair = pair;
@@ -51,6 +53,7 @@ final class WatchRuntime {
         }
 
         boolean answered() { return requestedSequence > 0 && receivedSequence >= requestedSequence; }
+        boolean ready() { return answered() || (requestedSequence == 0 && (!checkingPhone || phoneReachable != null)); }
     }
 
     static void changed(Context c) { c.sendBroadcast(new Intent(CHANGED).setPackage(c.getPackageName())); }
@@ -64,9 +67,13 @@ final class WatchRuntime {
             DoseBook book = store.receive(pair, payload, now);
             if (store.closing(pair)) WatchAlarms.clear(c);
             else if (refreshing(pair)) {
+                refresh.phoneReachable = true;
                 refresh.receivedSequence = Math.max(refresh.receivedSequence,
                         payload.optLong(CompanionLink.SNAPSHOT_PULL_SEQUENCE));
-                if (refresh.answered()) completeRefresh(c, refresh);
+                if (refresh.ready()) completeRefresh(c, refresh);
+            } else if (!book.simultaneous) {
+                // This snapshot just arrived from the bound phone.
+                updateAlarms(c, pair, book, now, 0, false);
             } else reconcileAlerts(c, pair, book, now);
         }
         changed(c);
@@ -128,13 +135,13 @@ final class WatchRuntime {
                 DoseBook book = store.book(pair, now);
                 long due = WatchAlarms.unalertedTrigger(app, pair, book, now, trigger, false);
                 PowerManager power = app.getSystemService(PowerManager.class);
-                if (due != 0 && (!power.isInteractive() || power.isDeviceIdleMode())) {
-                    updateAlarms(app, pair, book, now, trigger);
+                if (due != 0 && book.simultaneous && (!power.isInteractive() || power.isDeviceIdleMode())) {
+                    updateAlarms(app, pair, book, now, trigger, true);
                     changed(app);
                 } else if (due != 0) {
-                    startRefresh(app, pair, trigger, finished);
+                    startRefresh(app, pair, trigger, finished, !book.simultaneous);
                     waiting = true;
-                } else if (!refreshing(pair)) updateAlarms(app, pair, book, now, trigger);
+                } else if (!refreshing(pair)) updateAlarms(app, pair, book, now, trigger, book.simultaneous);
             }
         } catch (Exception e) {
             Log.e("WatchAlarm", "Could not read the scheduled reminder", e);
@@ -143,8 +150,13 @@ final class WatchRuntime {
 
     static void refresh(Context c, String pair) {
         synchronized (WatchStore.class) {
-            if (!pair.isEmpty() && !new WatchStore(c).closing(pair)) {
-                startRefresh(c.getApplicationContext(), pair, 0, null);
+            WatchStore store = new WatchStore(c);
+            if (!pair.isEmpty() && !store.closing(pair)) {
+                boolean simultaneous = true;
+                try {
+                    simultaneous = store.snapshot(pair).optBoolean(CompanionLink.SIMULTANEOUS_REMINDERS, true);
+                } catch (JSONException e) { Log.w("WatchSync", "Replacing unreadable cached plan", e); }
+                startRefresh(c.getApplicationContext(), pair, 0, null, !simultaneous);
             }
         }
         wake(c);
@@ -152,14 +164,33 @@ final class WatchRuntime {
 
     private static boolean refreshing(String pair) { return refresh != null && refresh.pair.equals(pair); }
 
-    private static void startRefresh(Context app, String pair, long trigger, Runnable finished) {
-        if (!refreshing(pair)) {
+    private static void startRefresh(Context app, String pair, long trigger, Runnable finished, boolean checkPhone) {
+        boolean newWindow = !refreshing(pair);
+        if (newWindow) {
             cancelRefresh();
             RefreshWindow window = new RefreshWindow(app, pair, trigger);
             refresh = window;
             MAIN.postDelayed(window.timeout, REFRESH_WAIT_MILLIS);
-            PULLS.execute(() -> requestSnapshot(app, window));
         } else if (refresh.trigger == 0) refresh.trigger = trigger;
+        if (checkPhone && !refresh.checkingPhone) {
+            RefreshWindow window = refresh;
+            window.checkingPhone = true;
+            PULLS.execute(() -> {
+                try {
+                    CompanionLink.checkPhoneReachable(app, pair, REMINDERS, reachable -> {
+                        synchronized (WatchStore.class) {
+                            if (refresh != window) return;
+                            window.phoneReachable = reachable;
+                            if (window.ready()) completeRefresh(app, window);
+                        }
+                    });
+                } catch (RuntimeException e) { Log.w("WatchSync", "Could not check phone connection", e); }
+            });
+        }
+        if (newWindow) {
+            RefreshWindow window = refresh;
+            PULLS.execute(() -> requestSnapshot(app, window));
+        }
         if (finished != null) refresh.broadcasts.add(finished);
     }
 
@@ -176,7 +207,7 @@ final class WatchRuntime {
             synchronized (WatchStore.class) {
                 if (refresh != window) return;
                 window.requestedSequence = sent;
-                if (sent == 0 || window.answered()) completeRefresh(app, window);
+                if (window.ready()) completeRefresh(app, window);
             }
         });
     }
@@ -190,7 +221,8 @@ final class WatchRuntime {
             DoseBook book = store.book(window.pair, now);
             long trigger = window.trigger != 0 ? window.trigger
                     : WatchAlarms.unalertedTrigger(c, window.pair, book, now, 0, true);
-            updateAlarms(c, window.pair, book, now, trigger);
+            boolean phoneReached = window.answered() || Boolean.TRUE.equals(window.phoneReachable);
+            updateAlarms(c, window.pair, book, now, trigger, book.simultaneous || !phoneReached);
             changed(c);
         } catch (Exception e) {
             Log.e("WatchAlarm", "Could not deliver the saved reminder", e);
@@ -258,14 +290,14 @@ final class WatchRuntime {
 
     private static void reconcileAlerts(Context c, String pair, DoseBook book, long now) {
         long due = WatchAlarms.unalertedTrigger(c, pair, book, now, 0, false);
-        if (due != 0) startRefresh(c.getApplicationContext(), pair, due, null);
-        else updateAlarms(c, pair, book, now, 0);
+        if (due != 0) startRefresh(c.getApplicationContext(), pair, due, null, !book.simultaneous);
+        else updateAlarms(c, pair, book, now, 0, book.simultaneous);
     }
 
-    private static void updateAlarms(Context c, String pair, DoseBook book, long now, long trigger) {
+    private static void updateAlarms(Context c, String pair, DoseBook book, long now, long trigger, boolean allowRinging) {
         WatchAlarms.schedule(c, book.nextWake);
         WatchAlarms.cleanupAt(c, book.cleanupAt);
-        WatchAlarms.display(c, pair, book, now, trigger);
+        WatchAlarms.display(c, pair, book, now, trigger, allowRinging);
     }
 
     static void wake(Context c) {
@@ -287,7 +319,7 @@ final class WatchRuntime {
                         long now = System.currentTimeMillis();
                         JSONArray edits = store.edits(pair);
                         DoseBook book = store.book(pair, edits, now);
-                        if (systemAction != null) updateAlarms(app, pair, book, now, 0);
+                        if (systemAction != null && book.simultaneous) updateAlarms(app, pair, book, now, 0, true);
                         else if (refreshing(pair)) WatchAlarms.schedule(app, book.nextWake);
                         else reconcileAlerts(app, pair, book, now);
                         if (unsent(edits) > 0) WatchAlarms.retryHandoff(app, true);

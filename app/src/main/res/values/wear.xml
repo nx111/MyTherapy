@@ -5,6 +5,8 @@
     <string name="watch_pairing">Paired watch</string>
     <string name="watch_pairing_bound">Paired watch (bound to %1$s)</string>
     <string name="watch_settings_summary">Pair a watch and sync medication reminders</string>
+    <string name="simultaneous_reminders">Simultaneous reminders</string>
+    <string name="simultaneous_reminders_summary">When on, both devices ring. When off, the watch rings only when disconnected.</string>
     <string name="watch_choose_account">Medication account</string>
     <string name="watch_account_label">Account · %1$s</string>
     <string name="watch_choose_device">Choose a watch</string>

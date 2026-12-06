@@ -45,6 +45,12 @@ public class WatchLinkServiceTest {
         static int count, drainAttempts, failAt, pulls;
         static long pullSequence;
         static Runnable beforePull;
+        static Boolean phoneReachable;
+        @Implementation public static void checkPhoneReachable(Context c, String pair,
+                java.util.concurrent.Executor executor, java.util.function.Consumer<Boolean> result) {
+            assertEquals("paired", pair);
+            if (phoneReachable != null) executor.execute(() -> result.accept(phoneReachable));
+        }
         @Implementation public static String pairId(Context c) { return "paired"; }
         @Implementation public static String pendingCode(Context c) { return ""; }
         @Implementation public static String pendingId(Context c) { return ""; }
