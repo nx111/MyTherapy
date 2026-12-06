@@ -55,6 +55,23 @@ final class LinkRuntime {
     private Boolean jobEnabled;
     private long capabilityVersion;
     volatile CompanionService service;
+    private final Object stateInitialization = new Object();
+    private volatile LinkState state;
+
+    // Readers need the last committed metadata even while a transport operation holds the monitor.
+    private static final class LinkState {
+        final JSONObject active, pending;
+        final boolean confirmed, draining;
+        final int queued;
+
+        LinkState(LinkProtocol protocol) {
+            active = protocol.record("active");
+            pending = protocol.record("pending");
+            confirmed = protocol.db.number("confirmed") != 0;
+            draining = protocol.db.number("drain") != 0;
+            queued = protocol.db.queued();
+        }
+    }
 
     private LinkRuntime(Context app) {
         this.app = app;
@@ -64,20 +81,28 @@ final class LinkRuntime {
         worker.execute(this::restore);
     }
 
-    synchronized JSONObject identity(boolean pending) {
-        JSONObject item = protocol.record(pending ? "pending" : "active");
-        if (pending && item.has("id") && item.optLong("expires") <= System.currentTimeMillis()) {
-            schedule(0);
-            return new JSONObject();
+    private LinkState readState() {
+        LinkState current = state;
+        if (current != null) return current;
+        synchronized (stateInitialization) {
+            if (state == null) state = new LinkState(protocol);
+            return state;
         }
-        return item;
     }
 
-    synchronized boolean confirmed() { return protocol.db.number("confirmed") != 0; }
-    synchronized boolean draining() { return protocol.db.number("drain") != 0; }
-    synchronized int queued() { return protocol.db.queued(); }
+    JSONObject identity(boolean pending) {
+        LinkState current = readState();
+        if (!pending) return current.active;
+        JSONObject item = current.pending;
+        return item.optLong("expires") > System.currentTimeMillis() ? item : new JSONObject();
+    }
+
+    boolean confirmed() { return readState().confirmed; }
+    boolean draining() { return readState().draining; }
+    int queued() { return readState().queued; }
 
     private synchronized void restore() {
+        readState();
         if (protocol.hasWork()) {
             updateJob(true);
             // Restore an in-flight pairing promptly while its code is still usable.
@@ -136,16 +161,19 @@ final class LinkRuntime {
     /** Hand frames to Play services only after the durable change that authorized them. */
     private synchronized void transaction(Operation operation) throws Exception {
         List<Runnable> frames = new ArrayList<>();
+        LinkState next = readState();
         SQLiteDatabase db = protocol.db.getWritableDatabase();
         db.beginTransaction();
         try {
             protocol.advance = false;
             protocol.changed = false;
             operation.run((node, frame) -> frames.add(() -> transmit(node, frame)));
+            if (protocol.changed) next = new LinkState(protocol);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
         }
+        state = next;
         if (protocol.advance) {
             boolean pending = protocol.hasWork();
             updateJob(pending);

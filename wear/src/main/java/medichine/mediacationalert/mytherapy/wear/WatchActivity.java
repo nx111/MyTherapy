@@ -37,6 +37,8 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class WatchActivity extends Activity {
     private static final int ACCENT = 0xff99e7d3;
@@ -44,11 +46,14 @@ public final class WatchActivity extends Activity {
     private static final int NOTIFICATION_PERMISSION = 1;
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm", Locale.US);
     private static final DateTimeFormatter DAY_TIME = DateTimeFormatter.ofPattern("M月d日 HH:mm", Locale.CHINA);
+    // Keep local journal reads and writes ordered while the sync queue waits for transport.
+    static final ExecutorService LOCAL = Executors.newSingleThreadExecutor();
 
     private ScrollView scroll;
     private LinearLayout column;
     private String selected = "", selectedPair = "", alarmTag = "";
     private boolean delay, settings, confirmUnpair, active, loading, invalidated;
+    private boolean savingDose, changingLink;
     private int limit = 8;
     private final Handler handler = new Handler(android.os.Looper.getMainLooper());
     private final Runnable tick = () -> {
@@ -127,6 +132,7 @@ public final class WatchActivity extends Activity {
         active = true;
         WatchRingService.retryWhenVisible(this, alarmTag);
         IntentFilter filter = new IntentFilter(WatchRuntime.CHANGED);
+        filter.addAction(CompanionLink.ACTION_CHANGED);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(updates, filter, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(updates, filter);
         WatchRuntime.wake(this);
@@ -145,26 +151,34 @@ public final class WatchActivity extends Activity {
         handler.removeCallbacks(tick);
         if (loading) { invalidated = true; return; }
         loading = true;
-        WatchRuntime.WORK.execute(() -> {
+        LOCAL.execute(() -> {
             try {
                 ViewState s = new ViewState();
                 s.pair = CompanionLink.pairId(this);
                 s.peer = CompanionLink.peerName(this);
                 s.peerId = CompanionLink.peerId(this);
                 s.account = CompanionLink.accountName(this);
-                s.draining = CompanionLink.isDraining(this);
+                boolean linkDraining = CompanionLink.isDraining(this);
                 s.pendingId = CompanionLink.pendingId(this);
                 s.code = CompanionLink.pendingCode(this);
                 s.pendingAccount = CompanionLink.pendingAccountName(this);
-                if (!s.pendingId.equals(CompanionLink.pendingId(this))) s.code = "";
                 s.pending = CompanionLink.queued(this);
                 synchronized (WatchStore.class) {
                     WatchStore store = new WatchStore(this);
-                    s.draining |= store.closing(s.pair);
+                    s.draining = linkDraining || store.closing(s.pair);
                     s.received = store.received(s.pair);
                     JSONArray edits = store.edits(s.pair);
                     s.pending += WatchRuntime.unsent(edits);
                     s.book = store.book(s.pair, edits, System.currentTimeMillis());
+                }
+                if (!s.pair.equals(CompanionLink.pairId(this))
+                        || !s.pendingId.equals(CompanionLink.pendingId(this))
+                        || linkDraining != CompanionLink.isDraining(this)) {
+                    runOnUiThread(() -> {
+                        loading = invalidated = false;
+                        reload();
+                    });
+                    return;
                 }
                 runOnUiThread(() -> {
                     loading = false;
@@ -184,6 +198,7 @@ public final class WatchActivity extends Activity {
                     column.removeAllViews();
                     label("暂时无法读取提醒", 18, Color.WHITE);
                     button("重试", this::reload);
+                    if (invalidated) { invalidated = false; reload(); }
                 });
             }
         });
@@ -221,8 +236,8 @@ public final class WatchActivity extends Activity {
             label(s.pendingAccount, 16, Color.WHITE);
             label("核对手机上的配对码", 13, SOFT);
             label(s.code, 28, ACCENT);
-            button("确认绑定", () -> work(() -> CompanionLink.acceptPair(this, s.pendingId)));
-            button("拒绝", () -> work(() -> CompanionLink.cancelPair(this, s.pendingId)));
+            button("确认绑定", () -> linkWork(() -> CompanionLink.acceptPair(this, s.pendingId)));
+            button("拒绝", () -> linkWork(() -> CompanionLink.cancelPair(this, s.pendingId)));
         } else if (s.pair.isEmpty()) {
             title("连接手机");
             label("请在手机 MyTherapy 中选择账户并发起手表配对。", 15, SOFT);
@@ -237,7 +252,12 @@ public final class WatchActivity extends Activity {
                     .addOnFailureListener(this, error -> connection.setText("手机连接状态未知"));
             label(s.draining ? "正在同步并解除绑定" : "已绑定 · 待同步 " + s.pending, 15, ACCENT);
             label(s.received == 0 ? "正在同步用药计划" : "最近同步 " + format(s.received, DAY_TIME), 13, SOFT);
-            button("立即同步", () -> work(() -> CompanionLink.refresh(this)));
+            if (s.book.nextWake > 0) {
+                String nextReminder = WatchAlarms.isSystemNext(this, s.book.nextWake)
+                        ? "系统下一闹钟 " : "下次计划提醒 ";
+                label(nextReminder + format(s.book.nextWake, DAY_TIME), 13, SOFT);
+            }
+            button("立即同步", () -> linkWork(() -> CompanionLink.refresh(this)));
             permissions();
             Intent fullScreen = new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", packageUri());
             if (Build.VERSION.SDK_INT >= 34 && fullScreen.resolveActivity(getPackageManager()) != null) {
@@ -246,7 +266,7 @@ public final class WatchActivity extends Activity {
             if (!s.draining) {
                 if (confirmUnpair) {
                     label("待同步操作送达后解除绑定？", 15, Color.WHITE);
-                    button("确认解除绑定", () -> work(() -> {
+                    button("确认解除绑定", () -> linkWork(() -> {
                         if (s.pair.equals(CompanionLink.pairId(this))) {
                             WatchRuntime.reconcile(this);
                             synchronized (WatchStore.class) {
@@ -274,7 +294,7 @@ public final class WatchActivity extends Activity {
             permissions();
             if (s.received == 0) {
                 label("正在同步用药计划", 16, SOFT);
-                button("重新同步", () -> work(() -> CompanionLink.refresh(this)));
+                button("重新同步", () -> linkWork(() -> CompanionLink.refresh(this)));
             } else if (s.book.groups.isEmpty()) label("未来七天没有提醒", 16, SOFT);
             else {
                 // Bring actionable overdue groups to the top even if an earlier group is complete.
@@ -357,9 +377,17 @@ public final class WatchActivity extends Activity {
         int[] ids = group.doses.stream().filter(d -> d.allows(verb)).mapToInt(d -> d.id).toArray();
         if (ids.length == 0) return;
         button(text + (ids.length > 1 ? " · " + ids.length + " 项" : ""), () -> {
+            if (savingDose) return;
+            savingDose = true;
             long at = System.currentTimeMillis();
             delay = false;
-            work(() -> WatchRuntime.click(this, s.pair, group.stamp, verb, minutes, ids, at));
+            LOCAL.execute(() -> {
+                try {
+                    WatchRuntime.click(this, s.pair, group.stamp, verb, minutes, ids, at);
+                    WatchRuntime.wake(this);
+                } catch (Exception e) { actionFailed(e); }
+                runOnUiThread(() -> { savingDose = false; reload(); });
+            });
         });
     }
 
@@ -408,16 +436,20 @@ public final class WatchActivity extends Activity {
         startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()));
     }
     private interface Task { void run() throws Exception; }
-    private void work(Task task) {
-        column.setEnabled(false);
-        for (int i = 0; i < column.getChildCount(); i++) column.getChildAt(i).setEnabled(false);
+    private void linkWork(Task task) {
+        if (changingLink) return;
+        changingLink = true;
         WatchRuntime.WORK.execute(() -> {
             try { task.run(); WatchRuntime.reconcile(this); }
-            catch (Exception e) {
-                Log.e("WatchView", "Action failed", e);
-                runOnUiThread(() -> Toast.makeText(this, "操作未完成，请重试", Toast.LENGTH_SHORT).show());
-            }
-            runOnUiThread(() -> { column.setEnabled(true); reload(); });
+            catch (Exception e) { actionFailed(e); }
+            runOnUiThread(() -> { changingLink = false; reload(); });
+        });
+    }
+
+    private void actionFailed(Exception e) {
+        Log.e("WatchView", "Action failed", e);
+        runOnUiThread(() -> {
+            if (active) Toast.makeText(this, "操作未完成，请重试", Toast.LENGTH_SHORT).show();
         });
     }
 

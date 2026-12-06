@@ -112,8 +112,10 @@ public class WatchLinkServiceTest {
         return null;
     }
     private static void render() throws Exception {
-        // Drain asynchronous journal work, then the activity's render/invalidation callbacks.
+        // A dose write can schedule reminders and handoff, and their broadcasts can request another render.
         for (int i = 0; i < 4; i++) {
+            WatchActivity.LOCAL.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            WatchRuntime.REMINDERS.submit(() -> {}).get(10, TimeUnit.SECONDS);
             WatchRuntime.WORK.submit(() -> {}).get(10, TimeUnit.SECONDS);
             shadowOf(android.os.Looper.getMainLooper()).idle();
         }
@@ -144,9 +146,14 @@ public class WatchLinkServiceTest {
         activity.get().onBackPressed();
         render();
         assertEquals(0, store.edits("paired").length());
-        button(root, "延后").performClick();
+        assertNull(button(root, "30 分钟"));
+        Button snooze = button(root, "延后");
+        assertNotNull(snooze);
+        assertTrue(snooze.performClick());
         render();
-        button(root, "30 分钟").performClick();
+        Button thirtyMinutes = button(root, "30 分钟");
+        assertNotNull(thirtyMinutes);
+        assertTrue(thirtyMinutes.performClick());
         render();
         JSONObject saved = store.edits("paired").getJSONObject(0).getJSONObject("payload");
         assertEquals("snooze", saved.getString("action"));
