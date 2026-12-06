@@ -120,6 +120,9 @@ public class PhonePairingTest {
         deliver(service, "watch-7", new JSONObject().put("op", "accept").put("id", pair).put("code", code));
         deliver(service, "watch-7", new JSONObject().put("op", "bound").put("id", pair));
         assertEquals(pair, CompanionLink.pairId(app));
+        LinkRuntime runtime = LinkRuntime.get(app);
+        runtime.edit(protocol -> protocol.reachability(false, false));
+        PhoneCompanionData.setSimultaneousReminders(app, false);
 
         JSONObject pull = new JSONObject().put("op", "data").put("id", pair).put("seq", 1)
                 .put("type", "pull").put("part", 0).put("count", 1)
@@ -128,13 +131,14 @@ public class PhonePairingTest {
             deliver(service, "another-watch", pull);
             assertEquals(0, store.number("received"));
             assertEquals(0, store.number(CompanionLink.SNAPSHOT_PULL_SEQUENCE));
+            runtime.edit(protocol -> protocol.reachability(true, true));
             deliver(service, "watch-7", pull);
             assertEquals(1, store.number("received"));
-            PhoneCompanionData.publish(app);
             try (Cursor c = store.read("SELECT body FROM outbox WHERE type='snapshot' ORDER BY seq DESC LIMIT 1")) {
                 assertTrue(c.moveToFirst());
                 JSONObject snapshot = new JSONObject(new String(c.getBlob(0), StandardCharsets.UTF_8));
                 assertEquals(1, snapshot.getLong(CompanionLink.SNAPSHOT_PULL_SEQUENCE));
+                assertFalse(snapshot.getBoolean(CompanionLink.SIMULTANEOUS_REMINDERS));
                 JSONArray plans = snapshot.getJSONArray("plans");
                 assertEquals(1, plans.length());
                 assertEquals("Bound plan", plans.getJSONObject(0).getString("title"));
@@ -162,13 +166,16 @@ public class PhonePairingTest {
 
             String pair = acceptOnWatch(service);
             shadowOf(Looper.getMainLooper()).idle();
+            assertFalse(simultaneousReminders.isEnabled());
             assertEquals("配对手表" + summary, row.getText().toString());
             deliver(service, "old-watch", LinkProtocol.object("op", "bound", "id", pair));
             shadowOf(Looper.getMainLooper()).idle();
             assertEquals("配对手表（已绑定 SM-TestPhone）" + summary, row.getText().toString());
+            assertTrue(simultaneousReminders.isEnabled());
 
             CompanionLink.unpair(activity);
             shadowOf(Looper.getMainLooper()).idle();
+            assertFalse(simultaneousReminders.isEnabled());
             assertEquals("配对手表" + summary, row.getText().toString());
             settings.dismiss();
         } finally {

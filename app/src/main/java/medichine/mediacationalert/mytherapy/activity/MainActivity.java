@@ -738,7 +738,6 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
                 .create();
         dialog.setOnDismissListener(d -> {
             if (mWatchPairingRow == watch) mWatchPairingRow = null;
-            simultaneousReminders.stopWatching();
             if (mSimultaneousRemindersSwitch == simultaneousReminders) mSimultaneousRemindersSwitch = null;
         });
         systemSettings.setOnClickListener(v -> {
@@ -754,10 +753,10 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
             openRingtonePicker();
         });
         dialog.show();
-        simultaneousReminders.startWatching();
     }
 
     private void updateWatchPairingRow() {
+        if (mSimultaneousRemindersSwitch != null) mSimultaneousRemindersSwitch.updateBinding();
         if (mWatchPairingRow != null) {
             mWatchPairingRow.setText(WatchPairingActivity.pairingTitle(this) + "\n"
                     + getString(R.string.watch_settings_summary));
@@ -1777,7 +1776,6 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         super.onResume();
         registerInAppConfirmationReceiver();
         updateWatchPairingRow();
-        if (mSimultaneousRemindersSwitch != null) mSimultaneousRemindersSwitch.startWatching();
         AlarmReceiver.setAppReminderUiActive(true);
         mDismissedFollowUpConfirmationScheduledAt = null;
         boolean forceTodayPage = shouldForceTodayPageOnActivation();
@@ -1820,7 +1818,6 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
         rememberLabListPosition();
         AlarmReceiver.setAppReminderUiActive(false);
         unregisterInAppConfirmationReceiver();
-        if (mSimultaneousRemindersSwitch != null) mSimultaneousRemindersSwitch.stopWatching();
         dismissMedicationReminderDialog();
         dismissFollowUpConfirmationDialog();
         super.onPause();
@@ -1835,7 +1832,6 @@ public class MainActivity extends AppCompatActivity implements ItemClickListener
             public void onReceive(Context context, Intent intent) {
                 if (CompanionLink.ACTION_CHANGED.equals(intent.getAction())) {
                     updateWatchPairingRow();
-                    if (mSimultaneousRemindersSwitch != null) mSimultaneousRemindersSwitch.bindingChanged();
                 } else if (AlarmReceiver.ACTION_IN_APP_CONFIRMATION.equals(intent.getAction())) {
                     showInAppFollowUpConfirmation(intent.getStringExtra(AlarmReceiver.EXTRA_SCHEDULED_AT));
                 } else if (AlarmReceiver.ACTION_IN_APP_MEDICATION_REMINDER.equals(intent.getAction())) {
