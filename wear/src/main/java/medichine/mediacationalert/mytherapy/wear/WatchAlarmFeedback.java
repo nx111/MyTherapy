@@ -57,8 +57,7 @@ final class WatchAlarmFeedback {
     private void startSound(Context context, int duration, boolean sustained) {
         // The local tone also has a native time limit when a background service cannot start.
         try {
-            AudioManager audio = context.getSystemService(AudioManager.class);
-            if (audio.getStreamVolume(AudioManager.STREAM_ALARM) == 0) return;
+            if (!allowsSound(context)) return;
             if (sustained && playSystemAlarm(context)) return;
             tone = new ToneGenerator(AudioManager.STREAM_ALARM, ToneGenerator.MAX_VOLUME);
             if (tone.startTone(ToneGenerator.TONE_CDMA_MED_L, duration)) return;
@@ -66,6 +65,14 @@ final class WatchAlarmFeedback {
             Log.w("WatchAlarm", "Could not play watch alarm tone", e);
         }
         releaseTone();
+    }
+
+    static boolean allowsSound(Context context) {
+        AudioManager audio = context.getSystemService(AudioManager.class);
+        return audio != null && audio.getRingerMode() == AudioManager.RINGER_MODE_NORMAL
+                && !audio.isStreamMute(AudioManager.STREAM_NOTIFICATION)
+                && audio.getStreamVolume(AudioManager.STREAM_NOTIFICATION) > 0
+                && audio.getStreamVolume(AudioManager.STREAM_ALARM) > 0;
     }
 
     private boolean playSystemAlarm(Context context) {

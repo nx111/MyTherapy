@@ -22,6 +22,7 @@ import java.util.Set;
 
 final class WatchAlarms {
     static final String CHANNEL = "doses";
+    private static final String VIBRATION_ONLY_CHANNEL = "doses_vibration_only";
     static final String ALARM_ENTRY = "medichine.mediacationalert.mytherapy.wear.WatchAlarm";
     static final String EXTRA_TRIGGER = "trigger";
     static final String EXTRA_ALARM_TAG = "alarmTag";
@@ -126,6 +127,16 @@ final class WatchAlarms {
         return manager.getNotificationChannel(CHANNEL);
     }
 
+    private static NotificationChannel vibrationOnlyChannel(NotificationManager manager) {
+        NotificationChannel channel = manager.getNotificationChannel(VIBRATION_ONLY_CHANNEL);
+        if (channel != null) return channel;
+        channel = new NotificationChannel(VIBRATION_ONLY_CHANNEL, "服药提醒（仅震动）",
+                NotificationManager.IMPORTANCE_HIGH);
+        channel.setSound(null, null);
+        manager.createNotificationChannel(channel);
+        return manager.getNotificationChannel(VIBRATION_ONLY_CHANNEL);
+    }
+
     static PendingIntent dismiss(Context c, String tag) {
         Intent intent = new Intent(c, WatchReceiver.class).setAction(WatchReceiver.DISMISS)
                 .setData(Uri.fromParts("mytherapy-alarm", tag, null)).putExtra(EXTRA_ALARM_TAG, tag);
@@ -192,6 +203,7 @@ final class WatchAlarms {
         boolean alarmRequested = false;
         NotificationChannel channel = channel(c);
         boolean notify = nm.areNotificationsEnabled() && channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
+        boolean quiet = !allowRinging || (notify && !WatchAlarmFeedback.allowsSound(c));
         for (DoseBook.Group group : book.groups.values()) {
             for (DoseBook.Phase phase : new DoseBook.Phase[]{DoseBook.Phase.DUE, DoseBook.Phase.REVIEW_DUE}) {
                 String tag = notificationTag(pair, group, phase);
@@ -225,14 +237,17 @@ final class WatchAlarms {
                 String title = group.stamp.substring(group.stamp.indexOf(' ') + 1)
                         + (phase == DoseBook.Phase.DUE ? "  该服药了" : "  请复核服药");
                 PendingIntent openDose = open(c, pair, group.stamp, false, ring ? tag : "");
-                Notification.Builder note = new Notification.Builder(c, CHANNEL)
+                // Group muting suppresses full-screen intents, so use a soundless channel for the popup.
+                boolean silentPopup = quiet && ring && channel.getImportance() >= NotificationManager.IMPORTANCE_HIGH;
+                NotificationChannel deliveryChannel = silentPopup ? vibrationOnlyChannel(nm) : channel;
+                Notification.Builder note = new Notification.Builder(c, deliveryChannel.getId())
                         .setSmallIcon(R.drawable.ic_dose).setContentTitle(title).setContentText(body)
                         .setStyle(new Notification.BigTextStyle().bigText(body)).setLocalOnly(true)
                         .setCategory(Notification.CATEGORY_ALARM).setVisibility(Notification.VISIBILITY_PRIVATE)
                         .setOnlyAlertOnce(!newAlarm).setContentIntent(openDose)
                         .setDeleteIntent(dismiss(c, tag));
                 if (ring) note.setFullScreenIntent(openDose, true);
-                if (!allowRinging) {
+                if (quiet && (!silentPopup || deliveryChannel.getSound() != null)) {
                     // Keep actions available without sound or vibration from the notification channel.
                     note.setGroup("quiet_doses").setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
                 }
