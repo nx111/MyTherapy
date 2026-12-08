@@ -1,8 +1,11 @@
 package medichine.mediacationalert.mytherapy.wear;
 
+import android.app.NotificationManager;
 import android.content.Context;
+import android.content.Intent;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -97,6 +100,31 @@ public class WatchOfflineStartupTest {
             sync.get(10, TimeUnit.SECONDS);
             WatchRuntime.WORK.submit(() -> {}).get(10, TimeUnit.SECONDS);
         }
+    }
+
+    @Test public void homeSettingsLinksToReminderNotificationsEvenWhenDisabled() throws Exception {
+        ActivityController<WatchActivity> activity = Robolectric.buildActivity(WatchActivity.class).setup();
+        try {
+            WatchActivity watch = activity.get();
+            View root = watch.getWindow().getDecorView();
+            render();
+            click(root, "设置\n测试 · 待同步 0");
+            click(root, "设置提醒通知");
+            Intent channelSettings = shadowOf(watch).getNextStartedActivity();
+            assertNotNull(channelSettings);
+            assertEquals(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS, channelSettings.getAction());
+            assertEquals(watch.getPackageName(), channelSettings.getStringExtra(Settings.EXTRA_APP_PACKAGE));
+            assertEquals(WatchAlarms.CHANNEL, channelSettings.getStringExtra(Settings.EXTRA_CHANNEL_ID));
+
+            click(root, "返回剂次");
+            shadowOf(watch.getSystemService(NotificationManager.class)).setNotificationsEnabled(false);
+            click(root, "设置\n测试 · 待同步 0");
+            click(root, "设置提醒通知");
+            Intent appSettings = shadowOf(watch).getNextStartedActivity();
+            assertNotNull(appSettings);
+            assertEquals(Settings.ACTION_APP_NOTIFICATION_SETTINGS, appSettings.getAction());
+            assertEquals(watch.getPackageName(), appSettings.getStringExtra(Settings.EXTRA_APP_PACKAGE));
+        } finally { activity.pause().stop().destroy(); }
     }
 
     private static void click(View root, String text) throws Exception {

@@ -241,9 +241,10 @@ public final class WatchActivity extends Activity {
         } else if (s.pair.isEmpty()) {
             title("连接手机");
             label("请在手机 MyTherapy 中选择账户并发起手表配对。", 15, SOFT);
-            permissions();
+            permissions(false);
         } else if (settings || s.draining) {
             title("连接与提醒");
+            permissions(true);
             label(s.account + " · " + s.peer, 16, Color.WHITE);
             TextView connection = label("正在检查手机连接", 13, SOFT);
             Wearable.getCapabilityClient(this).getCapability(CompanionLink.PHONE_CAPABILITY, CapabilityClient.FILTER_REACHABLE)
@@ -258,7 +259,6 @@ public final class WatchActivity extends Activity {
                 label(nextReminder + format(s.book.nextWake, DAY_TIME), 13, SOFT);
             }
             button("立即同步", () -> linkWork(() -> CompanionLink.refresh(this)));
-            permissions();
             Intent fullScreen = new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", packageUri());
             if (Build.VERSION.SDK_INT >= 34 && fullScreen.resolveActivity(getPackageManager()) != null) {
                 button("设置锁屏提醒", () -> launch(fullScreen));
@@ -290,8 +290,8 @@ public final class WatchActivity extends Activity {
                 WatchRingService.dismiss(ringing);
                 reload();
             });
-            button(s.account + " · 待同步 " + s.pending, () -> { settings = true; top(); reload(); });
-            permissions();
+            button("设置\n" + s.account + " · 待同步 " + s.pending, () -> { settings = true; top(); reload(); });
+            permissions(false);
             if (s.received == 0) {
                 label("正在同步用药计划", 16, SOFT);
                 button("重新同步", () -> linkWork(() -> CompanionLink.refresh(this)));
@@ -391,17 +391,21 @@ public final class WatchActivity extends Activity {
         });
     }
 
-    private void permissions() {
+    private void permissions(boolean onSettingsPage) {
         NotificationChannel doses = WatchAlarms.channel(this);
         Intent notifications = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
-        if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) {
+        boolean enabled = getSystemService(NotificationManager.class).areNotificationsEnabled();
+        if (!enabled && !onSettingsPage) {
             button("开启提醒通知", () -> { if (!requestNotifications(false)) launch(notifications); });
-        } else if (settings || doses.getImportance() < NotificationManager.IMPORTANCE_HIGH) {
+        } else if (onSettingsPage || doses.getImportance() < NotificationManager.IMPORTANCE_HIGH) {
             Intent channel = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())
                     .putExtra(Settings.EXTRA_CHANNEL_ID, WatchAlarms.CHANNEL);
-            button("设置提醒通知", () -> launch(channel, notifications));
+            button("设置提醒通知", () -> {
+                if (enabled) launch(channel, notifications);
+                else launch(notifications);
+            });
         }
         if (!WatchAlarms.exact(this)) button("允许准时提醒", () -> launch(
                 new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, packageUri())));
