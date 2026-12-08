@@ -127,8 +127,9 @@ public final class WatchRingService extends Service {
         status.setSound(null, null);
         notifications.createNotificationChannel(status);
         startForeground(NOTIFICATION, new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_dose)
-                .setContentTitle("用药提醒正在响铃").setOngoing(true).setLocalOnly(true)
-                .addAction(R.drawable.ic_dose, "停止响铃", WatchAlarms.dismiss(this, tag)).build());
+                .setContentTitle("用药提醒进行中").setOngoing(true).setLocalOnly(true)
+                .setGroup(CHANNEL).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+                .addAction(R.drawable.ic_dose, "停止提醒", WatchAlarms.dismiss(this, tag)).build());
 
         synchronized (WatchRingService.class) {
             running = this;

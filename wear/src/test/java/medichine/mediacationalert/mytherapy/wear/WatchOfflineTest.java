@@ -39,6 +39,7 @@ import org.robolectric.shadows.ShadowAlarmManager;
 import org.robolectric.shadows.ShadowPowerManager;
 import org.robolectric.shadows.ShadowToneGenerator;
 import org.robolectric.shadows.ShadowVibrator;
+import org.robolectric.util.ReflectionHelpers;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -557,26 +558,24 @@ public class WatchOfflineTest {
         assertTrue(shadowOf(alarms).getScheduledAlarms().isEmpty());
     }
 
-    @Test public void mutedDoseChannelStillStartsAlarmVibrationAndToneUntilDismissed() throws Exception {
+    @Test public void blockedDoseChannelKeepsAlarmVibratingWithoutToneUntilDismissed() throws Exception {
         NotificationManager notifications = app.getSystemService(NotificationManager.class);
         NotificationChannel muted = new NotificationChannel(WatchAlarms.CHANNEL, "Doses",
                 NotificationManager.IMPORTANCE_NONE);
-        muted.setSound(null, null);
+        muted.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM), WatchAlarmFeedback.ALARM_AUDIO);
         muted.enableVibration(false);
         notifications.createNotificationChannel(muted);
-        Settings.System.putString(app.getContentResolver(), Settings.System.ALARM_ALERT, null);
-        assertNull(RingtoneManager.getActualDefaultRingtoneUri(app, RingtoneManager.TYPE_ALARM));
+        enableAlarmSound(app);
         Intent playback = requestDosePlayback();
         assertEquals(0, notifications.getActiveNotifications().length);
         ServiceController<WatchRingService> controller = Robolectric.buildService(WatchRingService.class, playback).create();
         try {
-            enableAlarmSound(controller.get());
             ShadowVibrator motor = enableVibrator(controller.get());
             controller.startCommand(0, 1);
             assertNotNull(shadowOf(controller.get()).getLastForegroundNotification());
             assertTrue(motor.isVibrating());
             assertEquals(AudioAttributes.USAGE_ALARM, motor.getAudioAttributesFromLastVibration().getUsage());
-            assertAlarmTone(Duration.ofSeconds(30));
+            assertNoAlarmSound(controller.get());
             PowerManager.WakeLock wakeLock = ShadowPowerManager.getLatestWakeLock();
             assertTrue(wakeLock.isHeld());
 
@@ -593,7 +592,6 @@ public class WatchOfflineTest {
     @Test @Config(sdk = 35) public void vibrateModeKeepsTheAlarmPopupAndVibrationWithoutSound() throws Exception {
         AudioManager audio = enableAlarmSound(app);
         audio.setRingerMode(AudioManager.RINGER_MODE_VIBRATE);
-        Settings.System.putString(app.getContentResolver(), Settings.System.ALARM_ALERT, null);
 
         NotificationManager notifications = app.getSystemService(NotificationManager.class);
         assertNotNull(WatchAlarms.channel(app).getSound());
@@ -611,8 +609,38 @@ public class WatchOfflineTest {
             ShadowVibrator motor = enableVibrator(controller.get());
             controller.startCommand(0, 1);
             assertTrue(motor.isVibrating());
-            assertTrue(ShadowToneGenerator.getPlayedTones().isEmpty());
+            assertNoAlarmSound(controller.get());
         } finally { controller.destroy(); }
+    }
+
+    @Test @Config(sdk = 35) public void normalModeUsesASoundlessPopupAndStopsFeedbackAfterThirtySeconds()
+            throws Exception {
+        enableAlarmSound(app);
+        NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        Intent playback = requestDosePlayback();
+        ServiceController<WatchRingService> controller = Robolectric.buildService(WatchRingService.class, playback).create();
+        try {
+            Notification note = notifications.getActiveNotifications()[0].getNotification();
+            assertNotNull(note.fullScreenIntent);
+            NotificationChannel delivered = notifications.getNotificationChannel(note.getChannelId());
+            assertEquals(NotificationManager.IMPORTANCE_HIGH, delivered.getImportance());
+            assertNull(delivered.getSound());
+
+            ShadowVibrator motor = enableVibrator(controller.get());
+            controller.startCommand(0, 1);
+            WatchAlarmFeedback feedback = ReflectionHelpers.getField(controller.get(), "feedback");
+            assertTrue(ReflectionHelpers.getField(feedback, "ringtone") != null
+                    || ReflectionHelpers.getField(feedback, "tone") != null);
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(29));
+            assertTrue(motor.isVibrating());
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+            assertTrue(shadowOf(controller.get()).isStoppedBySelf());
+            assertFalse(motor.isVibrating());
+        } finally {
+            controller.destroy();
+            WatchRingService.dismiss(playback.getStringExtra(WatchAlarms.EXTRA_ALARM_TAG));
+            shadowOf(Looper.getMainLooper()).idle();
+        }
     }
 
     @Test public void shortAlarmVibratesWhenSilentOrWhenNotificationsAreMuted() {
@@ -627,6 +655,52 @@ public class WatchOfflineTest {
         shadowOf(audio).setIsStreamMute(AudioManager.STREAM_NOTIFICATION, false);
         audio.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0);
         assertShortVibrationOnly();
+
+        audio.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 3, 0);
+        audio.setStreamVolume(AudioManager.STREAM_ALARM, 0, 0);
+        assertShortVibrationOnly();
+    }
+
+    @Test public void shortAlarmVibratesWhenDoseChannelHasNoSound() {
+        NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        NotificationChannel channel = new NotificationChannel(WatchAlarms.CHANNEL, "Doses",
+                NotificationManager.IMPORTANCE_DEFAULT);
+        channel.setSound(null, null);
+        notifications.createNotificationChannel(channel);
+        enableAlarmSound(app);
+        assertShortVibrationOnly();
+    }
+
+    @Test public void shortAlarmVibratesWhenDefaultChannelSoundIsUnset() {
+        enableAlarmSound(app);
+        Settings.System.putString(app.getContentResolver(), Settings.System.ALARM_ALERT, null);
+        assertNull(RingtoneManager.getActualDefaultRingtoneUri(app, RingtoneManager.TYPE_ALARM));
+        assertShortVibrationOnly();
+    }
+
+    @Test public void shortAlarmVibratesWhenPopupChannelIsMuted() {
+        enableAlarmSound(app);
+        NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        notifications.createNotificationChannel(new NotificationChannel(WatchAlarms.POPUP_CHANNEL,
+                "Doses popup", NotificationManager.IMPORTANCE_LOW));
+        assertShortVibrationOnly();
+    }
+
+    @Test public void mutingNotificationsDuringShortAlarmStopsToneAndKeepsVibration() {
+        AudioManager audio = enableAlarmSound(app);
+        ShadowVibrator motor = enableVibrator(app);
+        WatchAlarmFeedback feedback = new WatchAlarmFeedback();
+        try {
+            assertTrue(feedback.start(app, 6_000, false));
+            assertAlarmTone(Duration.ofSeconds(6));
+            assertNotNull(ReflectionHelpers.getField(feedback, "tone"));
+            assertTrue(motor.isVibrating());
+
+            shadowOf(audio).setIsStreamMute(AudioManager.STREAM_NOTIFICATION, true);
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+            assertNull(ReflectionHelpers.getField(feedback, "tone"));
+            assertTrue(motor.isVibrating());
+        } finally { feedback.stop(); }
     }
 
     private void assertShortVibrationOnly() {
@@ -639,22 +713,21 @@ public class WatchOfflineTest {
         } finally { feedback.stop(); }
     }
 
-    @Test @Config(sdk = 35) public void disabledNotificationsAndZeroAlarmVolumeStillAllowAlarmVibration()
+    @Test @Config(sdk = 35) public void disabledNotificationsStillAllowAlarmVibration()
             throws Exception {
         NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        enableAlarmSound(app);
         shadowOf(notifications).setNotificationsEnabled(false);
-        Settings.System.putString(app.getContentResolver(), Settings.System.ALARM_ALERT, null);
         Intent playback = requestDosePlayback();
         assertEquals(0, notifications.getActiveNotifications().length);
         ServiceController<WatchRingService> controller = Robolectric.buildService(WatchRingService.class, playback).create();
         try {
-            enableAlarmSound(controller.get()).setStreamVolume(AudioManager.STREAM_ALARM, 0, 0);
             ShadowVibrator motor = enableVibrator(controller.get());
             controller.startCommand(0, 1);
             assertTrue(motor.isVibrating());
             VibrationAttributes attributes = (VibrationAttributes) motor.getVibrationAttributesFromLastVibration();
             assertEquals(VibrationAttributes.USAGE_ALARM, attributes.getUsage());
-            assertTrue(ShadowToneGenerator.getPlayedTones().isEmpty());
+            assertNoAlarmSound(controller.get());
         } finally { controller.destroy(); }
     }
 
@@ -708,7 +781,16 @@ public class WatchOfflineTest {
         audio.setRingerMode(AudioManager.RINGER_MODE_NORMAL);
         audio.setStreamVolume(AudioManager.STREAM_ALARM, 3, 0);
         audio.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 3, 0);
+        Settings.System.putString(context.getContentResolver(), Settings.System.ALARM_ALERT,
+                "content://media/internal/audio/media/1");
+        WatchAlarms.channel(context);
         return audio;
+    }
+
+    private static void assertNoAlarmSound(WatchRingService service) {
+        WatchAlarmFeedback feedback = ReflectionHelpers.getField(service, "feedback");
+        assertNull(ReflectionHelpers.getField(feedback, "ringtone"));
+        assertTrue(ShadowToneGenerator.getPlayedTones().isEmpty());
     }
 
     private static void assertAlarmTone(Duration duration) {

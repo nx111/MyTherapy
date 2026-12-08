@@ -220,7 +220,7 @@ public final class WatchActivity extends Activity {
                 button("解锁查看", () -> keyguard.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
                     @Override public void onDismissSucceeded() { reload(); }
                 }));
-                button("停止响铃", () -> { WatchRingService.dismiss(alarmTag); finish(); });
+                button("停止提醒", () -> { WatchRingService.dismiss(alarmTag); finish(); });
                 return;
             }
         }
@@ -286,7 +286,7 @@ public final class WatchActivity extends Activity {
             selected = "";
             title("用药提醒");
             String ringing = WatchRingService.ringingTag();
-            if (ringing != null) button("停止响铃", () -> {
+            if (ringing != null) button("停止提醒", () -> {
                 WatchRingService.dismiss(ringing);
                 reload();
             });
@@ -350,7 +350,7 @@ public final class WatchActivity extends Activity {
     }
     private void detail(ViewState s, DoseBook.Group group) {
         title(format(group.doses.get(0).scheduled, group.today ? CLOCK : DAY_TIME));
-        if (!alarmTag.isEmpty()) button("停止响铃", () -> {
+        if (!alarmTag.isEmpty()) button("停止提醒", () -> {
             WatchRingService.dismiss(alarmTag);
             alarmMode("");
             reload();
@@ -397,11 +397,11 @@ public final class WatchActivity extends Activity {
                 .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
         if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) {
             button("开启提醒通知", () -> { if (!requestNotifications(false)) launch(notifications); });
-        } else if (doses.getImportance() < NotificationManager.IMPORTANCE_HIGH) {
+        } else if (settings || doses.getImportance() < NotificationManager.IMPORTANCE_HIGH) {
             Intent channel = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())
                     .putExtra(Settings.EXTRA_CHANNEL_ID, WatchAlarms.CHANNEL);
-            button("设置提醒弹窗", () -> launch(channel, notifications));
+            button("设置提醒通知", () -> launch(channel, notifications));
         }
         if (!WatchAlarms.exact(this)) button("允许准时提醒", () -> launch(
                 new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, packageUri())));
