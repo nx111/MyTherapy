@@ -153,7 +153,7 @@ public class WatchLinkServiceTest {
         render();
         assertEquals(0, store.edits("paired").length());
         assertNull(button(root, "30 分钟"));
-        Button snooze = button(root, "延后");
+        Button snooze = button(root, "延迟");
         assertNotNull(snooze);
         assertTrue(snooze.performClick());
         render();

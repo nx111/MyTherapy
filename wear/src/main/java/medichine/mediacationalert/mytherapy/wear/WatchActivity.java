@@ -350,28 +350,33 @@ public final class WatchActivity extends Activity {
     }
     private void detail(ViewState s, DoseBook.Group group) {
         title(format(group.doses.get(0).scheduled, group.today ? CLOCK : DAY_TIME));
+		if(!delay){
+            actionButton(s, group, "take", 0, "服药");
+            actionButton(s, group, "review", 0, "复核");
+		}
         if (!alarmTag.isEmpty()) button("停止提醒", () -> {
             WatchRingService.dismiss(alarmTag);
             alarmMode("");
             reload();
         });
+        if (delay) {
+            label("延迟: ", 16, Color.WHITE);
+            for (int minutes : new int[]{10, 20, 30, 60}) actionButton(s, group, "snooze", minutes, minutes + " 分钟");
+        } else {
+            actionButton(s, group, "skip", 0, "跳过");
+            if (group.doses.stream().anyMatch(d -> d.allows("snooze"))) {
+                button("延迟", () -> { delay = true; top(); reload(); });
+            }
+        }
         for (DoseBook.Dose d : group.doses) {
             label(d.label(), 17, Color.WHITE);
             label(phase(d), 13, ACCENT);
         }
-        if (delay) {
-            label("延后多久？", 16, Color.WHITE);
-            for (int minutes : new int[]{10, 20, 30, 60}) actionButton(s, group, "snooze", minutes, minutes + " 分钟");
+		if (delay) {
             button("返回", () -> { delay = false; top(); reload(); });
-        } else {
-            actionButton(s, group, "review", 0, "已复核");
-            actionButton(s, group, "take", 0, "已服药");
-            actionButton(s, group, "skip", 0, "跳过");
-            if (group.doses.stream().anyMatch(d -> d.allows("snooze"))) {
-                button("延后", () -> { delay = true; top(); reload(); });
-            }
+		} else {
             button("返回剂次", this::home);
-        }
+		}
     }
     private void actionButton(ViewState s, DoseBook.Group group, String verb, int minutes, String text) {
         int[] ids = group.doses.stream().filter(d -> d.allows(verb)).mapToInt(d -> d.id).toArray();

@@ -79,7 +79,7 @@ public class WatchOfflineStartupTest {
             render();
             View root = activity.get().getWindow().getDecorView();
             click(root, "缓存药品");
-            click(root, "延后");
+            click(root, "延迟");
             click(root, "30 分钟");
 
             JSONObject saved = store.edits("paired").getJSONObject(0);
