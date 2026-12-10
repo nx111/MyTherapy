@@ -26,7 +26,9 @@ final class WatchAlarms {
     static final String ALARM_ENTRY = "medichine.mediacationalert.mytherapy.wear.WatchAlarm";
     static final String EXTRA_TRIGGER = "trigger";
     static final String EXTRA_ALARM_TAG = "alarmTag";
+    static final String EXTRA_DISMISSED_NOTIFICATION = "dismissedNotification";
     private static final String ALERTED = "alerted";
+    private static final String DISMISSED = "dismissed";
     // A sync or app launch can reconcile a just-due dose before its timer is delivered.
     private static final long RECENT = 2 * DoseBook.MINUTE;
     private static final int DOSE = 11;
@@ -142,9 +144,33 @@ final class WatchAlarms {
     }
 
     static PendingIntent dismiss(Context c, String tag) {
+        return dismiss(c, tag, null);
+    }
+
+    private static PendingIntent dismiss(Context c, String tag, String notification) {
+        String identity = notification == null ? tag : notification;
         Intent intent = new Intent(c, WatchReceiver.class).setAction(WatchReceiver.DISMISS)
-                .setData(Uri.fromParts("mytherapy-alarm", tag, null)).putExtra(EXTRA_ALARM_TAG, tag);
+                .setData(Uri.fromParts("mytherapy-alarm", identity, null)).putExtra(EXTRA_ALARM_TAG, tag)
+                .putExtra(EXTRA_DISMISSED_NOTIFICATION, notification);
         return PendingIntent.getBroadcast(c, 0, intent, IMMUTABLE);
+    }
+
+    static boolean notificationDismissed(Context c, String tag, String notification) {
+        synchronized (WatchStore.class) {
+            SharedPreferences shown = notificationPreferences(c);
+            Set<String> dismissed = new HashSet<>(shown.getStringSet(DISMISSED, Collections.emptySet()));
+            if (dismissed.add(notification)) shown.edit().putStringSet(DISMISSED, dismissed).apply();
+
+            // Cancel a quiet update of this occurrence if it crossed the user's dismissal.
+            PendingIntent deleted = dismiss(c, tag, notification);
+            NotificationManager manager = c.getSystemService(NotificationManager.class);
+            for (StatusBarNotification entry : manager.getActiveNotifications()) {
+                if (entry.getId() != DOSE || !tag.equals(entry.getTag())) continue;
+                if (!deleted.equals(entry.getNotification().deleteIntent)) return false;
+                manager.cancel(tag, DOSE);
+            }
+            return true;
+        }
     }
 
     private static PendingIntent open(Context c, String pair, String stamp, boolean snooze) {
@@ -182,7 +208,7 @@ final class WatchAlarms {
     }
 
     static long unalertedTrigger(Context c, String pair, DoseBook book, long now, long trigger, boolean catchUp) {
-        SharedPreferences shown = c.getSharedPreferences("watch_notifications", Context.MODE_PRIVATE);
+        SharedPreferences shown = notificationPreferences(c);
         Set<String> alerted = shown.getStringSet(ALERTED, Collections.emptySet());
         for (DoseBook.Group group : book.groups.values()) {
             for (DoseBook.Dose dose : group.doses) {
@@ -199,11 +225,17 @@ final class WatchAlarms {
 
     static void display(Context c, String pair, DoseBook book, long now, long trigger, boolean allowRinging) {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
-        SharedPreferences shown = c.getSharedPreferences("watch_notifications", Context.MODE_PRIVATE);
+        SharedPreferences shown = notificationPreferences(c);
         Map<String, String> active = new HashMap<>();
+        Map<String, Notification> posted = new HashMap<>();
+        for (StatusBarNotification entry : nm.getActiveNotifications()) {
+            if (entry.getId() == DOSE) posted.put(entry.getTag(), entry.getNotification());
+        }
         Set<String> due = new HashSet<>();
         Set<String> previouslyAlerted = shown.getStringSet(ALERTED, Collections.emptySet());
+        Set<String> previouslyDismissed = shown.getStringSet(DISMISSED, Collections.emptySet());
         Set<String> alerted = new HashSet<>();
+        Set<String> dismissed = new HashSet<>();
         boolean alarmRequested = false;
         NotificationChannel channel = channel(c);
         boolean notify = nm.areNotificationsEnabled() && channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
@@ -227,7 +259,10 @@ final class WatchAlarms {
                 }
                 if (body.length() == 0) continue;
                 due.add(tag);
-                boolean ring = allowRinging && newAlarm && !alarmRequested;
+                String notification = tag + "|" + membership;
+                boolean hidden = previouslyDismissed.contains(notification);
+                if (hidden) dismissed.add(notification);
+                boolean ring = allowRinging && newAlarm && !alarmRequested && !hidden;
                 if (ring) {
                     alarmRequested = true;
                     WatchRingService.start(c, tag);
@@ -235,22 +270,32 @@ final class WatchAlarms {
                 if (!notify) continue;
                 String fingerprint = membership + body.toString();
                 active.put(tag, fingerprint);
-                // A dismissed alert stays dismissed until the due group changes.
-                if (!newAlarm && fingerprint.equals(shown.getString(tag, ""))) continue;
+                if (hidden) continue;
+                boolean ringing = ring || tag.equals(WatchRingService.ringingTag());
+                Notification previous = posted.get(tag);
+                boolean finished = previous != null && Notification.CATEGORY_ALARM.equals(previous.category) && !ringing;
+                if (!newAlarm && previous != null && !finished && fingerprint.equals(shown.getString(tag, ""))) {
+                    continue;
+                }
                 String title = group.stamp.substring(group.stamp.indexOf(' ') + 1)
-                        + (phase == DoseBook.Phase.DUE ? "  该服药了" : "  请复核服药");
-                PendingIntent openDose = open(c, pair, group.stamp, false, ring ? tag : "");
+                        + (phase == DoseBook.Phase.DUE ? "  待服药" : "  待复核服药");
+                PendingIntent openDose = open(c, pair, group.stamp, false, ringing ? tag : "");
                 // The playback service owns the sound. Full-screen intents need a high, ungrouped channel.
-                boolean popup = ring && channel.getImportance() >= NotificationManager.IMPORTANCE_HIGH;
-                NotificationChannel deliveryChannel = popup ? popupChannel(nm) : channel;
+                NotificationChannel deliveryChannel = channel;
+                if (ringing && channel.getImportance() >= NotificationManager.IMPORTANCE_HIGH) {
+                    NotificationChannel popup = popupChannel(nm);
+                    Uri sound = popup.getSound();
+                    if (popup.getImportance() >= NotificationManager.IMPORTANCE_HIGH
+                            && (sound == null || Uri.EMPTY.equals(sound))) deliveryChannel = popup;
+                }
                 Notification.Builder note = new Notification.Builder(c, deliveryChannel.getId())
                         .setSmallIcon(R.drawable.ic_dose).setContentTitle(title).setContentText(body)
                         .setStyle(new Notification.BigTextStyle().bigText(body)).setLocalOnly(true)
-                        .setCategory(Notification.CATEGORY_ALARM).setVisibility(Notification.VISIBILITY_PRIVATE)
-                        .setOnlyAlertOnce(!newAlarm).setContentIntent(openDose)
-                        .setDeleteIntent(dismiss(c, tag));
-                Uri notificationSound = deliveryChannel.getSound();
-                if (popup && (notificationSound == null || Uri.EMPTY.equals(notificationSound))) {
+                        .setCategory(ringing ? Notification.CATEGORY_ALARM : Notification.CATEGORY_REMINDER)
+                        .setVisibility(Notification.VISIBILITY_PRIVATE)
+                        .setOnlyAlertOnce(!ring).setContentIntent(openDose)
+                        .setDeleteIntent(dismiss(c, tag, notification));
+                if (deliveryChannel != channel) {
                     note.setFullScreenIntent(openDose, true);
                 } else {
                     note.setGroup("quiet_doses").setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
@@ -265,17 +310,18 @@ final class WatchAlarms {
                 nm.notify(tag, DOSE, note.build());
             }
         }
-        for (StatusBarNotification old : nm.getActiveNotifications()) {
-            if (old.getId() == DOSE && !active.containsKey(old.getTag())) nm.cancel(old.getTag(), DOSE);
+        for (String tag : posted.keySet()) {
+            if (!active.containsKey(tag)) nm.cancel(tag, DOSE);
         }
         WatchRingService.retain(due);
         Map<String, ?> previous = shown.getAll();
-        int storedKeys = active.size() + (alerted.isEmpty() ? 0 : 1);
+        int storedKeys = active.size() + (alerted.isEmpty() ? 0 : 1) + (dismissed.isEmpty() ? 0 : 1);
         if (previous.size() != storedKeys || !previous.entrySet().containsAll(active.entrySet())
-                || !previouslyAlerted.equals(alerted)) {
+                || !previouslyAlerted.equals(alerted) || !previouslyDismissed.equals(dismissed)) {
             SharedPreferences.Editor edit = shown.edit().clear();
             for (Map.Entry<String, String> entry : active.entrySet()) edit.putString(entry.getKey(), entry.getValue());
             if (!alerted.isEmpty()) edit.putStringSet(ALERTED, alerted);
+            if (!dismissed.isEmpty()) edit.putStringSet(DISMISSED, dismissed);
             edit.apply();
         }
     }
@@ -302,6 +348,10 @@ final class WatchAlarms {
     }
 
     static void forgetDisplayed(Context c) {
-        c.getSharedPreferences("watch_notifications", Context.MODE_PRIVATE).edit().clear().apply();
+        notificationPreferences(c).edit().clear().apply();
+    }
+
+    private static SharedPreferences notificationPreferences(Context c) {
+        return c.getSharedPreferences("watch_notifications", Context.MODE_PRIVATE);
     }
 }

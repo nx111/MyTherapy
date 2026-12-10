@@ -17,7 +17,11 @@ public final class WatchReceiver extends BroadcastReceiver {
         Context app = context.getApplicationContext();
         String action = intent.getAction();
         if (DISMISS.equals(action)) {
-            WatchRingService.dismiss(intent.getStringExtra(WatchAlarms.EXTRA_ALARM_TAG));
+            String tag = intent.getStringExtra(WatchAlarms.EXTRA_ALARM_TAG);
+            String notification = intent.getStringExtra(WatchAlarms.EXTRA_DISMISSED_NOTIFICATION);
+            if (tag != null && (notification == null || WatchAlarms.notificationDismissed(app, tag, notification))) {
+                WatchRingService.dismiss(tag);
+            }
             return;
         }
         long trigger = intent.getLongExtra(WatchAlarms.EXTRA_TRIGGER, 0);

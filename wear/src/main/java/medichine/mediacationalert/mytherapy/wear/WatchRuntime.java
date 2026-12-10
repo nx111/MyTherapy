@@ -304,6 +304,14 @@ final class WatchRuntime {
         restore(c, null, null);
     }
 
+    static void restoreAfterPlayback(Context c) {
+        PowerManager.WakeLock awake = c.getSystemService(PowerManager.class)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MyTherapy:pendingReminder");
+        awake.setReferenceCounted(false);
+        awake.acquire(5_000);
+        restore(c, null, () -> { if (awake.isHeld()) awake.release(); });
+    }
+
     static void restore(Context c, String systemAction, Runnable finished) {
         Context app = c.getApplicationContext();
         REMINDERS.execute(() -> {

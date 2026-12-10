@@ -212,7 +212,7 @@ public final class WatchActivity extends Activity {
             KeyguardManager keyguard = getSystemService(KeyguardManager.class);
             boolean due = group != null && group.doses.stream().anyMatch(d ->
                     alarmTag.endsWith("|" + d.phase.name()));
-            if (!due) {
+            if (!due || !alarmTag.equals(WatchRingService.ringingTag())) {
                 alarmMode("");
                 if (keyguard.isDeviceLocked()) { finish(); return; }
             } else if (keyguard.isDeviceLocked()) {
@@ -305,7 +305,7 @@ public final class WatchActivity extends Activity {
                         boolean needsAction = group.doses.stream().anyMatch(d ->
                                 d.phase == DoseBook.Phase.DUE || d.phase == DoseBook.Phase.REVIEW_DUE);
                         if (due != needsAction || shown >= limit) continue;
-                        if (!heading) { label(due ? "到点剂次" : "近期剂次", 14, ACCENT); heading = true; }
+                        if (!heading) { label(due ? "待处理剂次" : "近期剂次", 14, ACCENT); heading = true; }
                         DoseBook.Dose first = group.doses.get(0);
                         String when = group.today ? format(first.scheduled, CLOCK) : format(first.scheduled, DAY_TIME);
                         String names = group.doses.size() == 1 ? first.plan.optString("title") : group.doses.size() + " 项用药";

@@ -64,7 +64,9 @@ public final class WatchRingService extends Service {
             MAIN.postDelayed(() -> {
                 synchronized (WatchRingService.class) {
                     if (shortRing != playback) return;
-                    stopShortRing();
+                    if (tag.equals(deferredTag)) deferredTag = null;
+                    try { WatchRuntime.restoreAfterPlayback(app); }
+                    finally { stopShortRing(); }
                 }
                 WatchRuntime.changed(app);
             }, SHORT_RING_MILLIS);
@@ -144,8 +146,14 @@ public final class WatchRingService extends Service {
         try {
             if (feedback.start(this, RING_MILLIS, true)) {
                 timeout = () -> {
-                    stopPlayback();
-                    stopSelf(startId);
+                    synchronized (WatchRingService.class) {
+                        if (incoming == request) requestedTag = null;
+                    }
+                    try { WatchRuntime.restoreAfterPlayback(this); }
+                    finally {
+                        stopPlayback();
+                        stopSelf(startId);
+                    }
                 };
                 MAIN.postDelayed(timeout, RING_MILLIS);
             } else stopSelf(startId);

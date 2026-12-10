@@ -23,6 +23,7 @@ import android.os.SystemClock;
 import android.os.VibrationAttributes;
 import android.os.Vibrator;
 import android.provider.Settings;
+import android.service.notification.StatusBarNotification;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -757,6 +758,122 @@ public class WatchOfflineTest {
             WatchRingService.dismiss(tag);
             shadowOf(Looper.getMainLooper()).idle();
         }
+    }
+
+    @Test @Config(sdk = 31, instrumentedPackages = "medichine.mediacationalert.mytherapy.wear")
+    public void naturalRingTimeoutReplacesPopupWithActionableReminder()
+            throws Exception {
+        assertTrue(SystemClock.setCurrentTimeMillis(eight));
+        enableAlarmSound(app);
+        NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        Intent playback = requestDosePlayback();
+        StatusBarNotification original = doseNotice(notifications);
+        assertEquals(Notification.CATEGORY_ALARM, original.getNotification().category);
+        assertNotNull(original.getNotification().fullScreenIntent);
+
+        try {
+            ServiceController<WatchRingService> controller = Robolectric.buildService(WatchRingService.class, playback)
+                    .create();
+            try {
+                controller.startCommand(0, 1);
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
+                assertTrue(shadowOf(controller.get()).isStoppedBySelf());
+            } finally {
+                controller.destroy();
+            }
+            assertRestoredReminderAndClearOnResolution(notifications, original);
+        } finally {
+            WatchAlarms.clear(app);
+        }
+    }
+
+    @Test @Config(sdk = 31, instrumentedPackages = "medichine.mediacationalert.mytherapy.wear")
+    public void rejectedServiceTimeoutRestoresDoseNoticeRemovedBySystem()
+            throws Exception {
+        assertTrue(SystemClock.setCurrentTimeMillis(eight));
+        enableAlarmSound(app);
+        enableVibrator(app);
+        NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        AtomicInteger startAttempts = new AtomicInteger();
+        Context rejecting = new ContextWrapper(app) {
+            @Override public ComponentName startForegroundService(Intent service) {
+                startAttempts.incrementAndGet();
+                throw new ForegroundServiceStartNotAllowedException("Background start rejected");
+            }
+        };
+        try {
+            WatchAlarms.display(rejecting, "watch", store.book("watch", eight), eight, eight, true);
+            StatusBarNotification original = doseNotice(notifications);
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(original.getTag(), WatchRingService.ringingTag());
+
+            notifications.cancel(original.getTag(), original.getId());
+            assertEquals(0, notifications.getActiveNotifications().length);
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(6));
+
+            assertRestoredReminderAndClearOnResolution(notifications, original);
+            assertEquals(1, startAttempts.get());
+        } finally {
+            WatchAlarms.clear(app);
+            shadowOf(Looper.getMainLooper()).idle();
+        }
+    }
+
+    @Test public void explicitlyClearedDoseNoticeStaysHiddenUntilItsMembershipChanges() throws Exception {
+        long now = eight + 3 * DoseBook.MINUTE;
+        NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        WatchAlarms.display(app, "watch", store.book("watch", now), now, 0, false);
+        StatusBarNotification original = doseNotice(notifications);
+        Intent dismiss = shadowOf(original.getNotification().deleteIntent).getSavedIntent();
+        notifications.cancel(original.getTag(), original.getId());
+        new WatchReceiver().onReceive(app, dismiss);
+
+        WatchAlarms.display(app, "watch", store.book("watch", now), now, 0, true);
+        assertEquals(0, notifications.getActiveNotifications().length);
+        assertEquals(DoseBook.Phase.DUE, group(now).doses.get(0).phase);
+
+        store.receive("watch", snapshot(row(1).put("skipped", true)), now);
+        WatchAlarms.display(app, "watch", store.book("watch", now), now, 0, true);
+        Notification reminder = doseNotice(notifications).getNotification();
+        String text = reminder.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString();
+        assertTrue(text.contains("药2"));
+        assertFalse(text.contains("药1"));
+    }
+
+    private StatusBarNotification doseNotice(NotificationManager notifications) {
+        int doseId = ReflectionHelpers.getStaticField(WatchAlarms.class, "DOSE");
+        return Arrays.stream(notifications.getActiveNotifications())
+                .filter(entry -> entry.getId() == doseId)
+                .findFirst().orElseThrow(() -> new AssertionError("Missing dose notification"));
+    }
+
+    private void assertRestoredReminderAndClearOnResolution(NotificationManager notifications,
+                                                           StatusBarNotification original) throws Exception {
+        shadowOf(Looper.getMainLooper()).idle();
+        WatchRuntime.REMINDERS.submit(() -> {}).get(10, TimeUnit.SECONDS);
+        StatusBarNotification restored = doseNotice(notifications);
+        assertEquals(original.getTag(), restored.getTag());
+        assertEquals(original.getId(), restored.getId());
+        Notification reminder = restored.getNotification();
+        assertEquals(Notification.CATEGORY_REMINDER, reminder.category);
+        assertNull(reminder.fullScreenIntent);
+        assertNotNull(reminder.getGroup());
+        assertEquals(Notification.GROUP_ALERT_SUMMARY, reminder.getGroupAlertBehavior());
+        Notification.Action[] actions = original.getNotification().actions;
+        assertEquals(3, actions.length);
+        assertEquals(actions.length, reminder.actions.length);
+        for (int i = 0; i < actions.length; i++) {
+            assertEquals(actions[i].title, reminder.actions[i].title);
+            assertEquals(actions[i].actionIntent, reminder.actions[i].actionIntent);
+        }
+        assertNull(shadowOf((Application) app).getNextStartedService());
+        assertEquals(0, store.edits("watch").length());
+
+        long now = System.currentTimeMillis();
+        store.receive("watch", snapshot(row(1).put("skipped", true), row(2).put("skipped", true)), now);
+        WatchAlarms.display(app, "watch", store.book("watch", now), now, 0, true);
+        assertFalse(Arrays.stream(notifications.getActiveNotifications()).anyMatch(
+                entry -> entry.getId() == original.getId() && original.getTag().equals(entry.getTag())));
     }
 
     private Intent requestDosePlayback() throws Exception {
