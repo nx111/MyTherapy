@@ -359,6 +359,10 @@ public final class WatchActivity extends Activity {
             alarmMode("");
             reload();
         });
+        for (DoseBook.Dose d : group.doses) {
+            label(d.label(), 17, Color.WHITE);
+            label(phase(d), 13, ACCENT);
+        }
         if (delay) {
             label("延迟: ", 16, Color.WHITE);
             for (int minutes : new int[]{10, 20, 30, 60}) actionButton(s, group, "snooze", minutes, minutes + " 分钟");
@@ -367,10 +371,6 @@ public final class WatchActivity extends Activity {
             if (group.doses.stream().anyMatch(d -> d.allows("snooze"))) {
                 button("延迟", () -> { delay = true; top(); reload(); });
             }
-        }
-        for (DoseBook.Dose d : group.doses) {
-            label(d.label(), 17, Color.WHITE);
-            label(phase(d), 13, ACCENT);
         }
 		if (delay) {
             button("返回", () -> { delay = false; top(); reload(); });
